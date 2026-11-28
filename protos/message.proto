@@ -88,6 +88,9 @@ message LoginRequest {
   string my_platform = 13;
   bytes hwid = 14;
   string avatar = 17;
+  // NeoDesk: the caller secret of the RelayResponse, which the controlled
+  // side hands to the server's caller check.
+  string nd_caller_secret = 1001;
 }
 
 message Terminal {
