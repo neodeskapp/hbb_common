@@ -169,6 +169,10 @@ message RelayResponse {
   int32 feedback = 9;
   bytes socket_addr_v6 = 10;
   int32 upnp_port = 11;
+  // NeoDesk: the one-time caller secret signal sends only to the initiator
+  // over a secure channel; the initiator puts it into its LoginRequest so
+  // the controlled side's caller check can prove who connected.
+  string nd_caller_secret = 1001;
 }
 
 message SoftwareUpdate { string url = 1; }
