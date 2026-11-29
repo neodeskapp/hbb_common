@@ -710,8 +710,21 @@ mod tests {
     fn a_renamed_service_with_its_own_config_takes_nothing() {
         let r = Renamed::new("renamed-own");
         Renamed::write_config(&r.root().join(CONFIG), Renamed::NEW, "id-own");
-        Renamed::write_config(&r.program_data.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-pd");
-        Renamed::write_config(&r.roaming.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-ls");
+        // The old service's configs are older than its own
+        let hour_ago = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
+        for dir in [
+            r.program_data.join(Renamed::OLD).join(CONFIG),
+            r.roaming.join(Renamed::OLD).join(CONFIG),
+        ] {
+            let id = if dir.starts_with(&r.program_data) { "id-pd" } else { "id-ls" };
+            Renamed::write_config(&dir, Renamed::OLD, id);
+            for file in ["", "2"] {
+                let path = dir.join(format!("{}{file}.toml", Renamed::OLD));
+                filetime::set_file_mtime(&path, hour_ago).unwrap();
+            }
+        }
         assert_eq!(Renamed::id(&r.start()), "id-own");
         assert!(!r.old_dir().exists(), "the LocalService copy was made");
     }
