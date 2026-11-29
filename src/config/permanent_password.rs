@@ -15,6 +15,24 @@ pub(super) const DEFAULT_SALT_LEN: usize = 32;
 pub const ENCRYPT_MAX_LEN: usize = 128; // used for password, pin, etc, not for all
 const VERSION_LEN: usize = 2;
 
+/// The fewest characters a person may give the permanent password when
+/// they set or change it in the app's dialog.
+///
+/// Only the dialog applies it ([`is_permanent_password_long_enough`]).
+/// [`super::Config::set_permanent_password`] takes any length, so a shorter
+/// password that is stored already keeps working, and so do the paths an
+/// organisation deploys with (`--password`, the mobile password link). A
+/// password the server hands over as its salted hash
+/// ([`super::Config::set_permanent_password_h1`]) has no length to check.
+pub const PERMANENT_PASSWORD_MIN_LEN: usize = 8;
+
+/// Whether `password` is long enough to become the permanent password when a
+/// person sets it: at least [`PERMANENT_PASSWORD_MIN_LEN`] characters, or
+/// empty, which removes the password. Counts characters, not bytes.
+pub fn is_permanent_password_long_enough(password: &str) -> bool {
+    password.is_empty() || password.chars().count() >= PERMANENT_PASSWORD_MIN_LEN
+}
+
 #[cfg(test)]
 pub(super) fn is_permanent_password_hashed_storage(v: &str) -> bool {
     decode_permanent_password_h1_from_hashed_storage(v).is_some()
@@ -224,6 +242,20 @@ mod tests {
 
     fn encode_hbbs_preset_password_storage_from_h1(h1: &[u8; PERMANENT_PASSWORD_H1_LEN]) -> String {
         HBBS_PRESET_PASSWORD_HASH_PREFIX.to_owned() + &base64::encode(h1, base64::Variant::Original)
+    }
+
+    #[test]
+    fn test_permanent_password_needs_the_minimum_length() {
+        assert_eq!(PERMANENT_PASSWORD_MIN_LEN, 8);
+        assert!(!is_permanent_password_long_enough("Abcdef1"));
+        assert!(!is_permanent_password_long_enough("1"));
+        assert!(is_permanent_password_long_enough("Abcdef12"));
+        assert!(is_permanent_password_long_enough("Abcdef123"));
+        // Characters, not bytes: seven umlauts are 14 bytes and still short
+        assert!(!is_permanent_password_long_enough("äöüäöüä"));
+        assert!(is_permanent_password_long_enough("äöüäöüäö"));
+        // Empty removes the password
+        assert!(is_permanent_password_long_enough(""));
     }
 
     #[test]

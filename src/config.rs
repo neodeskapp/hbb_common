@@ -27,9 +27,10 @@ mod service_dir;
 
 pub use permanent_password::{
     compute_permanent_password_h1, decode_permanent_password_h1_from_storage,
-    decode_preset_password_h1_from_storage, local_permanent_password_storage_is_usable_for_auth,
-    permanent_password_storage_from_h1, preset_permanent_password_storage_is_usable_for_auth,
-    ENCRYPT_MAX_LEN,
+    decode_preset_password_h1_from_storage, is_permanent_password_long_enough,
+    local_permanent_password_storage_is_usable_for_auth, permanent_password_storage_from_h1,
+    preset_permanent_password_storage_is_usable_for_auth, ENCRYPT_MAX_LEN,
+    PERMANENT_PASSWORD_MIN_LEN,
 };
 use permanent_password::{
     decode_permanent_password_h1_from_hashed_storage, decrypt_permanent_password_str_or_original,
@@ -4266,6 +4267,29 @@ mod tests {
             assert!(Config::is_using_preset_password());
             assert_eq!(Config::get_effective_permanent_password_salt(), "local1");
         });
+    }
+
+    // The minimum length is the dialog's rule: a shorter password that a
+    // deployment script set (`--password`) or an older version stored is
+    // still stored and still lets the other side in.
+    #[test]
+    fn test_short_permanent_password_is_stored_and_verifies() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let short = "12345";
+        assert!(!is_permanent_password_long_enough(short));
+
+        assert!(Config::set_permanent_password(short));
+
+        assert!(Config::has_local_permanent_password());
+        let (storage, salt) = Config::get_local_permanent_password_storage_and_salt();
+        let stored = decode_permanent_password_h1_from_storage(&storage).unwrap();
+        assert_eq!(stored, compute_permanent_password_h1(short, &salt));
+        assert_ne!(stored, compute_permanent_password_h1("12346", &salt));
+        // Loading the stored config again keeps it as it is
+        let loaded = Config::load_::<Config>("");
+        assert_eq!(loaded.password, storage);
     }
 
     #[test]
