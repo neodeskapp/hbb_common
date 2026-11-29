@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::app_rename::{self, copy_tree, CopyFile};
 use crate::log;
 
 /// The folder in `root` that holds the service's config.
@@ -24,7 +25,7 @@ const MOVE_LOCK: &str = "move.lock";
 /// the service moves its config while its logger asks for its log folder.
 static NOTES: std::sync::Mutex<Vec<(log::Level, String)>> = std::sync::Mutex::new(Vec::new());
 
-fn note(level: log::Level, message: String) {
+pub(super) fn note(level: log::Level, message: String) {
     if level <= log::max_level() {
         log::log!(level, "{message}");
     } else {
@@ -59,9 +60,15 @@ pub(super) fn is_system_profile(config_dir: &Path) -> bool {
 /// was kept in `old_dir` so far. The first call in a process makes
 /// `%ProgramData%\<app_name>` a folder only SYSTEM and Administrators can
 /// open and moves the config there; when that fails, the service keeps its
-/// config in `old_dir` this time.
+/// config in `old_dir` this time. `renamed_from` is the app's old name and
+/// its config folder in the LocalService profile, for an app that was
+/// renamed ([`carry_renamed`]).
 #[cfg(windows)]
-pub(super) fn config_dir(app_name: &str, old_dir: PathBuf) -> PathBuf {
+pub(super) fn config_dir(
+    app_name: &str,
+    old_dir: PathBuf,
+    renamed_from: Option<(&str, PathBuf)>,
+) -> PathBuf {
     static DIRS: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
     let mut dirs = DIRS.lock().unwrap_or_else(|err| err.into_inner());
     if let Some((_, dir)) = dirs.iter().find(|(name, _)| name == app_name) {
@@ -69,7 +76,9 @@ pub(super) fn config_dir(app_name: &str, old_dir: PathBuf) -> PathBuf {
         return dir.clone();
     }
     let root = program_data().join(app_name);
-    let dir = match prepare(&root, &old_dir) {
+    let renamed_from = renamed_from
+        .map(|(old_name, old_app_dir)| (old_name, program_data().join(old_name), old_app_dir));
+    let dir = match prepare(app_name, &root, &old_dir, renamed_from) {
         Ok(dir) => dir,
         Err(err) => {
             note(
@@ -97,9 +106,27 @@ fn program_data() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn prepare(root: &Path, old_dir: &Path) -> io::Result<PathBuf> {
+fn prepare(
+    app_name: &str,
+    root: &Path,
+    old_dir: &Path,
+    renamed_from: Option<(&str, PathBuf, PathBuf)>,
+) -> io::Result<PathBuf> {
     secure::make_root(root)?;
     let lock = lock(root)?;
+    if let Some((old_name, old_root, old_app_dir)) = renamed_from {
+        match carry_renamed(root, old_dir, app_name, old_name, &old_root, &old_app_dir) {
+            Ok(true) => note(
+                log::Level::Info,
+                format!("The service took the config of {old_name}"),
+            ),
+            Ok(false) => {}
+            Err(err) => note(
+                log::Level::Error,
+                format!("The service could not take the config of {old_name}: {err}"),
+            ),
+        }
+    }
     let moved = move_config(old_dir, root);
     drop(lock);
     // A process still waiting for the lock makes the file again
@@ -131,6 +158,30 @@ fn lock(root: &Path) -> io::Result<fs::File> {
         io::ErrorKind::TimedOut,
         "another process of the service holds the move lock",
     ))
+}
+
+/// For an app that was renamed (config/app_rename.rs): carries the service
+/// config of the old app `old_name` over to the app `app_name` before the
+/// move. It comes from `old_root\config`, the old app's folder in
+/// %ProgramData%, or else from the old app's folder in the LocalService
+/// profile, `old_app_dir`, into `old_dir`, which the move takes next. A
+/// service that has its config in `root` already takes nothing.
+pub(super) fn carry_renamed(
+    root: &Path,
+    old_dir: &Path,
+    app_name: &str,
+    old_name: &str,
+    old_root: &Path,
+    old_app_dir: &Path,
+) -> io::Result<bool> {
+    let old_config = old_root.join(CONFIG);
+    if app_rename::has_config(&old_config, old_name) {
+        return app_rename::carry_over(&old_config, &root.join(CONFIG), old_name, app_name);
+    }
+    if root.join(CONFIG).is_dir() {
+        return Ok(false);
+    }
+    app_rename::carry_over(old_app_dir, old_dir, old_name, app_name)
 }
 
 /// Moves the config folder `old_dir` into `root` once and returns the
@@ -188,25 +239,6 @@ fn remove_old(old_dir: &Path) {
             );
         }
     }
-}
-
-type CopyFile = dyn Fn(&Path, &Path) -> io::Result<()>;
-
-/// Copies the files and folders in `from` to the new folder `to` with
-/// `copy`, leaving out links.
-fn copy_tree(from: &Path, to: &Path, copy: &CopyFile) -> io::Result<()> {
-    fs::create_dir(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let target = to.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_tree(&entry.path(), &target, copy)?;
-        } else if file_type.is_file() {
-            copy(&entry.path(), &target)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -577,6 +609,111 @@ mod tests {
         assert!(old.join("NeoDesk Client.toml").exists());
         assert!(old.join("NeoDesk Client2.toml").exists());
         fs::remove_dir_all(&base).ok();
+    }
+
+    /// The layout of a renamed app's service: %ProgramData%, the LocalService
+    /// profile's Roaming folder, and the new app's folder in both.
+    struct Renamed {
+        base: PathBuf,
+        program_data: PathBuf,
+        roaming: PathBuf,
+    }
+
+    impl Renamed {
+        const OLD: &'static str = "NeoDesk Client";
+        const NEW: &'static str = "NeoDesk Desktop";
+
+        fn new(name: &str) -> Self {
+            let base = temp_root(name);
+            let program_data = base.join("ProgramData");
+            let roaming = base.join("LocalService").join("Roaming");
+            fs::create_dir_all(program_data.join(Self::NEW)).unwrap();
+            fs::create_dir_all(&roaming).unwrap();
+            Self {
+                base,
+                program_data,
+                roaming,
+            }
+        }
+
+        fn write_config(dir: &Path, name: &str, id: &str) {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(format!("{name}.toml")), id).unwrap();
+            fs::write(dir.join(format!("{name}2.toml")), b"options").unwrap();
+        }
+
+        fn root(&self) -> PathBuf {
+            self.program_data.join(Self::NEW)
+        }
+
+        fn old_dir(&self) -> PathBuf {
+            self.roaming.join(Self::NEW).join(CONFIG)
+        }
+
+        /// What the service's first process does: carry over, then move.
+        fn start(&self) -> PathBuf {
+            carry_renamed(
+                &self.root(),
+                &self.old_dir(),
+                Self::NEW,
+                Self::OLD,
+                &self.program_data.join(Self::OLD),
+                &self.roaming.join(Self::OLD).join(CONFIG),
+            )
+            .unwrap();
+            move_config(&self.old_dir(), &self.root()).unwrap()
+        }
+
+        fn id(dir: &Path) -> String {
+            fs::read_to_string(dir.join(format!("{}.toml", Self::NEW))).unwrap()
+        }
+    }
+
+    impl Drop for Renamed {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.base).ok();
+        }
+    }
+
+    #[test]
+    fn a_renamed_service_takes_the_config_of_its_old_name_from_program_data() {
+        let r = Renamed::new("renamed-pd");
+        Renamed::write_config(&r.program_data.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-pd");
+        let dir = r.start();
+        assert_eq!(dir, r.root().join(CONFIG));
+        assert_eq!(Renamed::id(&dir), "id-pd");
+        assert!(dir.join(format!("{}2.toml", Renamed::NEW)).exists());
+        // The old service's folder is left as it is
+        assert!(r
+            .program_data
+            .join(Renamed::OLD)
+            .join(CONFIG)
+            .join(format!("{}.toml", Renamed::OLD))
+            .exists());
+        // Started again: nothing comes over the config it has
+        fs::write(dir.join(format!("{}.toml", Renamed::NEW)), "changed").unwrap();
+        assert_eq!(Renamed::id(&r.start()), "changed");
+    }
+
+    #[test]
+    fn a_renamed_service_of_a_version_before_l442_takes_the_localservice_config() {
+        let r = Renamed::new("renamed-ls");
+        Renamed::write_config(&r.roaming.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-ls");
+        let dir = r.start();
+        assert_eq!(dir, r.root().join(CONFIG));
+        assert_eq!(Renamed::id(&dir), "id-ls");
+        // The move takes the copy out of the LocalService profile again
+        assert!(!r.old_dir().exists());
+    }
+
+    #[test]
+    fn a_renamed_service_with_its_own_config_takes_nothing() {
+        let r = Renamed::new("renamed-own");
+        Renamed::write_config(&r.root().join(CONFIG), Renamed::NEW, "id-own");
+        Renamed::write_config(&r.program_data.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-pd");
+        Renamed::write_config(&r.roaming.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-ls");
+        assert_eq!(Renamed::id(&r.start()), "id-own");
+        assert!(!r.old_dir().exists(), "the LocalService copy was made");
     }
 
     #[cfg(unix)]
