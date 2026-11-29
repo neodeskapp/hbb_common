@@ -5145,6 +5145,11 @@ mod tests {
     #[test]
     fn test_permanent_password_from_h1_needs_the_secrets() {
         let h1 = compute_permanent_password_h1("Console-Set-1", "s");
+        // Not holding the secrets is process-wide: the other config tests
+        // wait until it is restored
+        let _lock = CONFIG_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let _guard = SecretsHolderGuard;
         Config::set_holds_secrets(false);
         assert!(!Config::set_permanent_password_h1(&h1, "s"));
