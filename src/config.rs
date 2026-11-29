@@ -20,8 +20,9 @@ use sodiumoxide::base64;
 use sodiumoxide::crypto::sign;
 
 mod permanent_password;
-#[cfg(any(windows, test))]
 pub mod app_rename;
+// Its log notes serve the carry-over of a renamed app on every platform
+#[cfg_attr(not(windows), allow(dead_code))]
 mod service_dir;
 
 pub use permanent_password::{
