@@ -7,7 +7,11 @@
 //! - The old folder is copied, not moved, and left as it is: an older
 //!   version started again still finds its config.
 //! - A folder of the new name that holds a config already is the app's
-//!   config: nothing is carried over and the old one is not read again.
+//!   config: nothing is carried over and the old one is not read again,
+//!   unless the old app changed its config after the new one last did (a
+//!   new app that was removed again left its folder, and the old app ran
+//!   since). The copy keeps the files' times, so a carried config is never
+//!   older than the one it came from.
 //! - The copy goes to a folder next to the new one and becomes the new
 //!   folder in one rename, so a config of the new name is always whole.
 //! - One process at a time carries over: processes of the same app that
@@ -47,6 +51,30 @@ pub fn has_config(dir: &Path, name: &str) -> bool {
     dir.join(format!("{name}.toml")).is_file()
 }
 
+/// When the app `name` last changed its config in `dir`: the newer of
+/// `<name>.toml` (ID, key) and `<name>2.toml` (settings).
+fn config_time(dir: &Path, name: &str) -> Option<std::time::SystemTime> {
+    [format!("{name}.toml"), format!("{name}2.toml")]
+        .iter()
+        .filter_map(|file| fs::metadata(dir.join(file)).and_then(|m| m.modified()).ok())
+        .max()
+}
+
+/// Whether the config of the old name is to be carried over: there is one,
+/// and the new folder has none or an older one.
+fn takes_old_config(old_dir: &Path, new_dir: &Path, old_name: &str, new_name: &str) -> bool {
+    if !has_config(old_dir, old_name) {
+        return false;
+    }
+    if !has_config(new_dir, new_name) {
+        return true;
+    }
+    match (config_time(old_dir, old_name), config_time(new_dir, new_name)) {
+        (Some(old), Some(new)) => old > new,
+        _ => false,
+    }
+}
+
 /// The name of a file of the app `old_name` for the app `new_name`: a name
 /// that starts with the old app name (`<old>.toml`, `<old>2.toml`,
 /// `<old>_local.toml`, `<old>_ab` and so on) starts with the new one.
@@ -81,7 +109,7 @@ pub(super) fn carry_over_with(
     new_name: &str,
     copy: &CopyFile,
 ) -> io::Result<bool> {
-    if has_config(new_dir, new_name) || !has_config(old_dir, old_name) {
+    if !takes_old_config(old_dir, new_dir, old_name, new_name) {
         return Ok(false);
     }
     let parent = new_dir
@@ -94,7 +122,7 @@ pub(super) fn carry_over_with(
         .unwrap_or_default();
     let _lock = Lock::take(&parent.join(format!(".{base}.carry.lock")))?;
     // Another process carried it over while this one waited
-    if has_config(new_dir, new_name) {
+    if !takes_old_config(old_dir, new_dir, old_name, new_name) {
         return Ok(false);
     }
     let staging = parent.join(format!(".{base}.carrying"));
@@ -118,7 +146,8 @@ pub(super) fn carry_over_with(
 }
 
 /// Moves what `staging` holds into the folder `new_dir`, which exists
-/// without a config, in place of what it has; the config file goes last.
+/// without a config or with an older one, in place of what it has; the
+/// config file goes last.
 fn merge(staging: &Path, new_dir: &Path, new_name: &str) -> io::Result<()> {
     let config = format!("{new_name}.toml");
     for entry in fs::read_dir(staging)? {
@@ -316,9 +345,10 @@ mod tests {
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         assert!(carry_over(&old, &new, OLD, NEW).unwrap());
-        // The app changed its settings, the old version its own
+        // The copy keeps the times: started again at once, nothing comes over
+        assert!(!carry_over(&old, &new, OLD, NEW).unwrap());
+        // The app changed its settings since
         fs::write(new.join(format!("{NEW}2.toml")), b"changed").unwrap();
-        fs::write(old.join(format!("{OLD}2.toml")), b"stale").unwrap();
         assert!(!carry_over(&old, &new, OLD, NEW).unwrap());
         assert_eq!(
             fs::read(new.join(format!("{NEW}2.toml"))).unwrap(),
@@ -327,10 +357,50 @@ mod tests {
         fs::remove_dir_all(&base).ok();
     }
 
+    /// Sets the modification time of `path` to `secs_ago` seconds ago.
+    fn age(path: &Path, secs_ago: u64) {
+        let time = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(time)).unwrap();
+    }
+
+    #[test]
+    fn an_old_config_changed_after_the_new_one_comes_over_again() {
+        // A NeoDesk Desktop that was removed left its folder; NeoDesk Client
+        // ran since and changed a setting (B's exe update run, 04:00)
+        let base = temp_base("newer-old");
+        let old = old_config(&base);
+        let new = base.join(NEW).join("config");
+        fs::create_dir_all(&new).unwrap();
+        for (file, text) in [("", "enc_id = 'id'"), ("2", "rename-test-marker = 'kept'")] {
+            let path = new.join(format!("{NEW}{file}.toml"));
+            fs::write(&path, text).unwrap();
+            age(&path, 3600);
+        }
+        fs::write(
+            old.join(format!("{OLD}2.toml")),
+            b"rename-test-marker = 'exe-kept'",
+        )
+        .unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+        assert_eq!(
+            fs::read(new.join(format!("{NEW}2.toml"))).unwrap(),
+            b"rename-test-marker = 'exe-kept'"
+        );
+        assert_eq!(
+            fs::read(new.join(format!("{NEW}.toml"))).unwrap(),
+            b"enc_id = 'id'\nkey_pair = 'kp'"
+        );
+        assert!(!base.join(NEW).join(".config.carrying").exists());
+        fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn a_config_of_the_new_name_wins() {
         let base = temp_base("both");
         let old = old_config(&base);
+        for file in ["", "2"] {
+            age(&old.join(format!("{OLD}{file}.toml")), 3600);
+        }
         let new = base.join(NEW).join("config");
         fs::create_dir_all(&new).unwrap();
         fs::write(new.join(format!("{NEW}.toml")), b"enc_id = 'new'").unwrap();
