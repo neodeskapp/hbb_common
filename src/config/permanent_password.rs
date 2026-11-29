@@ -50,6 +50,19 @@ pub(super) fn encode_permanent_password_encrypted_storage_from_h1(
     encrypt_permanent_password_storage(&hashed_storage)
 }
 
+/// The stored form of a permanent password given as its salted hash `h1`
+/// (SHA-256 of the password and `salt`), as [`Config::set_permanent_password`]
+/// stores a typed one. None without a salt: the hash is bound to it.
+pub fn permanent_password_storage_from_h1(
+    h1: &[u8; PERMANENT_PASSWORD_H1_LEN],
+    salt: &str,
+) -> Option<String> {
+    if salt.is_empty() {
+        return None;
+    }
+    encode_permanent_password_encrypted_storage_from_h1(h1)
+}
+
 pub(super) fn decode_permanent_password_h1_from_hashed_storage(
     storage: &str,
 ) -> Option<[u8; PERMANENT_PASSWORD_H1_LEN]> {
