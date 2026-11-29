@@ -21,6 +21,7 @@ use sodiumoxide::crypto::sign;
 
 mod permanent_password;
 #[cfg(any(windows, test))]
+pub mod app_rename;
 mod service_dir;
 
 pub use permanent_password::{
@@ -71,7 +72,7 @@ lazy_static::lazy_static! {
     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    pub static ref APP_NAME: RwLock<String> = RwLock::new("NeoDesk Client".to_owned());
+    pub static ref APP_NAME: RwLock<String> = RwLock::new("NeoDesk Desktop".to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
@@ -595,6 +596,53 @@ fn patch(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Carries the config of the app's old name over to its config folder
+/// `dir` once per process, before anything reads it (config/app_rename.rs).
+/// `renamed_from` gives the old name and its config folder for a renamed
+/// app. Other threads that ask for the folder meanwhile wait.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn carry_over_renamed(
+    dir: &Path,
+    app_name: &str,
+    renamed_from: impl FnOnce() -> Option<(&'static str, PathBuf)>,
+) {
+    static CARRIED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    // Tests use the config folder of whoever runs them: a developer's own
+    // config stays where it is
+    if cfg!(test) || app_rename::old_app_name(app_name).is_none() {
+        return;
+    }
+    let mut carried = CARRIED.lock().unwrap_or_else(|err| err.into_inner());
+    if carried.iter().any(|done| done == dir) {
+        drop(carried);
+        service_dir::flush_notes();
+        return;
+    }
+    carried.push(dir.to_owned());
+    if let Some((old_name, old_dir)) = renamed_from() {
+        match app_rename::carry_over(&old_dir, dir, old_name, app_name) {
+            Ok(true) => service_dir::note(
+                log::Level::Info,
+                format!(
+                    "Took the config of {old_name} from {} to {}",
+                    old_dir.display(),
+                    dir.display()
+                ),
+            ),
+            Ok(false) => {}
+            Err(err) => service_dir::note(
+                log::Level::Error,
+                format!(
+                    "Could not take the config of {old_name} from {}: {err}",
+                    old_dir.display()
+                ),
+            ),
+        }
+    }
+    drop(carried);
+    service_dir::flush_notes();
+}
+
 impl Config2 {
     fn load() -> Config2 {
         let mut config = Config::load_::<Config2>("2");
@@ -1005,6 +1053,12 @@ impl Config {
             #[cfg(target_os = "macos")]
             let org = ORG.read().unwrap().clone();
             let app_name = APP_NAME.read().unwrap().clone();
+            // The old name's config folder, for an app that was renamed
+            let renamed_from = || {
+                let old_name = app_rename::old_app_name(&app_name)?;
+                let project = directories_next::ProjectDirs::from("", &org, old_name)?;
+                Some((old_name, patch(project.config_dir().to_path_buf())))
+            };
             // /var/root for root
             if let Some(project) = directories_next::ProjectDirs::from("", &org, &app_name) {
                 // The Windows service keeps its config in a folder of its own (L442)
@@ -1013,11 +1067,13 @@ impl Config {
                     let mut path = service_dir::config_dir(
                         &app_name,
                         patch(project.config_dir().to_path_buf()),
+                        renamed_from(),
                     );
                     path.push(p);
                     return path;
                 }
                 let mut path = patch(project.config_dir().to_path_buf());
+                carry_over_renamed(&path, &app_name, renamed_from);
                 path.push(p);
                 return path;
             }
@@ -1387,6 +1443,13 @@ impl Config {
     /// before the logger ran (L487).
     #[cfg(windows)]
     pub fn flush_service_dir_notes() {
+        service_dir::flush_notes();
+    }
+
+    /// Writes the log lines of the config moves (the Windows service's, the
+    /// carry-over of a renamed app's config) that came before the logger
+    /// ran.
+    pub fn flush_config_notes() {
         service_dir::flush_notes();
     }
 
@@ -4026,7 +4089,7 @@ mod tests {
 
     #[test]
     fn test_app_identity_is_neodesk() {
-        assert_eq!(APP_NAME.read().unwrap().as_str(), "NeoDesk Client");
+        assert_eq!(APP_NAME.read().unwrap().as_str(), "NeoDesk Desktop");
         #[cfg(target_os = "macos")]
         assert_eq!(ORG.read().unwrap().as_str(), "sk.neode");
         assert_eq!(EXE_NAME, "neodesk");
@@ -4814,8 +4877,8 @@ mod tests {
             ));
             fs::remove_dir_all(&dir).ok();
             fs::create_dir_all(&dir).unwrap();
-            let file = dir.join("NeoDesk Client.toml");
-            let file2 = dir.join("NeoDesk Client2.toml");
+            let file = dir.join("NeoDesk Desktop.toml");
+            let file2 = dir.join("NeoDesk Desktop2.toml");
             store_path(file.clone(), config).unwrap();
             store_path(file2.clone(), config2).unwrap();
             let before_this_program = crate::get_exe_time() - Duration::from_secs(60);
