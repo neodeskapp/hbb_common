@@ -12,6 +12,26 @@ use crate::{config::Config, log};
 #[cfg(not(debug_assertions))]
 use std::process::exit;
 
+/// What the Linux crash notice says when a crash looked like the hardware
+/// codec's and hardware encoding was turned off for the next start.
+#[cfg(any(test, all(target_os = "linux", not(debug_assertions))))]
+fn crash_notice(app: &str) -> String {
+    format!("{app} closed after a crash. Hardware encoding is now turned off.")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_crash_notice_names_the_app() {
+        let text = super::crash_notice("NeoDesk Companion");
+        assert_eq!(
+            text,
+            "NeoDesk Companion closed after a crash. Hardware encoding is now turned off."
+        );
+        assert!(!text.contains("RustDesk"), "{text}");
+    }
+}
+
 #[cfg(not(debug_assertions))]
 static mut GLOBAL_CALLBACK: Option<Box<dyn Fn()>> = None;
 
@@ -54,12 +74,10 @@ extern "C" fn breakdown_signal_handler(sig: i32) {
     );
     if !info.is_empty() {
         #[cfg(target_os = "linux")]
-        linux::system_message(
-            "RustDesk",
-            &format!("Got signal {} and exit.{}", sig, info),
-            true,
-        )
-        .ok();
+        {
+            let app = crate::config::APP_NAME.read().unwrap().clone();
+            linux::system_message(&app, &crash_notice(&app), true).ok();
+        }
     }
     unsafe {
         #[allow(static_mut_refs)]
