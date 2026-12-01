@@ -2739,14 +2739,24 @@ impl LocalConfig {
         Config::store_(self, "_local");
     }
 
+    /// Changes this process's copy as `change` says and stores it when
+    /// `change` returns true. See [`change_local_config_file`]: the window
+    /// and the person's server process keep the same file.
+    fn change(change: impl FnOnce(&mut LocalConfig) -> bool) {
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        let file = Config::file_("_local");
+        *config = change_local_config_file(&file, &config, change);
+    }
+
     pub fn get_kb_layout_type() -> String {
         LOCAL_CONFIG.read().unwrap().kb_layout_type.clone()
     }
 
     pub fn set_kb_layout_type(kb_layout_type: String) {
-        let mut config = LOCAL_CONFIG.write().unwrap();
-        config.kb_layout_type = kb_layout_type;
-        config.store();
+        Self::change(|config| {
+            config.kb_layout_type = kb_layout_type;
+            true
+        });
     }
 
     pub fn get_size() -> Size {
@@ -2754,22 +2764,27 @@ impl LocalConfig {
     }
 
     pub fn set_size(x: i32, y: i32, w: i32, h: i32) {
-        let mut config = LOCAL_CONFIG.write().unwrap();
         let size = (x, y, w, h);
-        if size == config.size || size.2 < 300 || size.3 < 300 {
+        if size.2 < 300 || size.3 < 300 {
             return;
         }
-        config.size = size;
-        config.store();
+        Self::change(|config| {
+            if size == config.size {
+                return false;
+            }
+            config.size = size;
+            true
+        });
     }
 
     pub fn set_remote_id(remote_id: &str) {
-        let mut config = LOCAL_CONFIG.write().unwrap();
-        if remote_id == config.remote_id {
-            return;
-        }
-        config.remote_id = remote_id.into();
-        config.store();
+        Self::change(|config| {
+            if remote_id == config.remote_id {
+                return false;
+            }
+            config.remote_id = remote_id.into();
+            true
+        });
     }
 
     pub fn get_remote_id() -> String {
@@ -2777,12 +2792,13 @@ impl LocalConfig {
     }
 
     pub fn set_fav(fav: Vec<String>) {
-        let mut lock = LOCAL_CONFIG.write().unwrap();
-        if lock.fav == fav {
-            return;
-        }
-        lock.fav = fav;
-        lock.store();
+        Self::change(|config| {
+            if config.fav == fav {
+                return false;
+            }
+            config.fav = fav;
+            true
+        });
     }
 
     pub fn get_fav() -> Vec<String> {
@@ -2816,29 +2832,27 @@ impl LocalConfig {
 
     pub fn set_option(k: String, v: String) {
         if !is_option_can_save(&OVERWRITE_LOCAL_SETTINGS, &k, &DEFAULT_LOCAL_SETTINGS, &v) {
-            let mut config = LOCAL_CONFIG.write().unwrap();
-            if config.options.remove(&k).is_some() {
-                config.store();
+            Self::change(|config| config.options.remove(&k).is_some());
+            return;
+        }
+        Self::change(|config| {
+            // The custom client will explictly set "default" as the default language.
+            let is_custom_client_default_lang = k == keys::OPTION_LANGUAGE && v == "default";
+            if is_custom_client_default_lang {
+                config.options.insert(k, "".to_owned());
+                return true;
             }
-            return;
-        }
-        let mut config = LOCAL_CONFIG.write().unwrap();
-        // The custom client will explictly set "default" as the default language.
-        let is_custom_client_default_lang = k == keys::OPTION_LANGUAGE && v == "default";
-        if is_custom_client_default_lang {
-            config.options.insert(k, "".to_owned());
-            config.store();
-            return;
-        }
-        let v2 = if v.is_empty() { None } else { Some(&v) };
-        if v2 != config.options.get(&k) {
+            let v2 = if v.is_empty() { None } else { Some(&v) };
+            if v2 == config.options.get(&k) {
+                return false;
+            }
             if v2.is_none() {
                 config.options.remove(&k);
             } else {
                 config.options.insert(k, v);
             }
-            config.store();
-        }
+            true
+        });
     }
 
     pub fn get_flutter_option(k: &str) -> String {
@@ -2852,16 +2866,18 @@ impl LocalConfig {
     }
 
     pub fn set_flutter_option(k: String, v: String) {
-        let mut config = LOCAL_CONFIG.write().unwrap();
-        let v2 = if v.is_empty() { None } else { Some(&v) };
-        if v2 != config.ui_flutter.get(&k) {
+        Self::change(|config| {
+            let v2 = if v.is_empty() { None } else { Some(&v) };
+            if v2 == config.ui_flutter.get(&k) {
+                return false;
+            }
             if v2.is_none() {
                 config.ui_flutter.remove(&k);
             } else {
                 config.ui_flutter.insert(k, v);
             }
-            config.store();
-        }
+            true
+        });
     }
 
     pub fn get_connection_mode() -> String {
@@ -2910,14 +2926,43 @@ impl LocalConfig {
         status: &str,
         error: &str,
     ) {
-        let mut config = LOCAL_CONFIG.write().unwrap();
-        config.neodesk_connection_mode = mode.to_owned();
-        config.neodesk_connection_mode_revision = revision;
-        config.neodesk_connection_mode_command_id = command_id.to_owned();
-        config.neodesk_connection_mode_status = status.to_owned();
-        config.neodesk_connection_mode_error = error.to_owned();
-        config.store();
+        Self::change(|config| {
+            config.neodesk_connection_mode = mode.to_owned();
+            config.neodesk_connection_mode_revision = revision;
+            config.neodesk_connection_mode_command_id = command_id.to_owned();
+            config.neodesk_connection_mode_status = status.to_owned();
+            config.neodesk_connection_mode_error = error.to_owned();
+            true
+        });
     }
+}
+
+/// Changes the `_local` config in `file` as `change` says, storing it when
+/// `change` returns true, and returns the config the process keeps.
+///
+/// The window and the person's server process of an installed client on
+/// Linux and macOS run as the same user and keep the same `_local` file,
+/// each with a copy in memory. Stored from that copy, a change from one
+/// dropped what the other had written since it loaded the file: the server
+/// process's telemetry and enrollment state took out the language and theme
+/// the window had just saved, and the window's next setting took out the
+/// server process's. A change starts from what the file holds now; only a
+/// file that doesn't read (gone, or a write in progress) leaves `memory`.
+fn change_local_config_file(
+    file: &Path,
+    memory: &LocalConfig,
+    change: impl FnOnce(&mut LocalConfig) -> bool,
+) -> LocalConfig {
+    let mut config = match confy::load_path::<LocalConfig>(file) {
+        Ok(on_disk) => on_disk,
+        Err(_) => memory.clone(),
+    };
+    if change(&mut config) {
+        if let Err(err) = store_path(file.to_path_buf(), &config) {
+            log::error!("Failed to store _local config: {err}");
+        }
+    }
+    config
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -4219,6 +4264,95 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn local_config_test_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nd-localconfig-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("_local.toml")
+    }
+
+    fn local_option(config: &LocalConfig, key: &str) -> Option<String> {
+        config.options.get(key).cloned()
+    }
+
+    /// The window and the person's server process keep the same `_local`
+    /// file on Linux and macOS. The server process stored its telemetry
+    /// sequence from the copy it loaded at its start and took out the
+    /// language and theme the window had saved since; they were gone at the
+    /// next start of the window.
+    #[test]
+    fn test_local_config_change_keeps_what_another_process_stored() {
+        let path = local_config_test_file("two-processes");
+        let mut start = LocalConfig::default();
+        start
+            .options
+            .insert("neodesk-telemetry-sequence".to_owned(), "10".to_owned());
+        store_path(path.clone(), &start).unwrap();
+        let window: LocalConfig = confy::load_path(&path).unwrap();
+        let server: LocalConfig = confy::load_path(&path).unwrap();
+
+        let window = change_local_config_file(&path, &window, |c| {
+            c.options.insert("lang".to_owned(), "de".to_owned());
+            c.options.insert("theme".to_owned(), "dark".to_owned());
+            true
+        });
+        let server = change_local_config_file(&path, &server, |c| {
+            c.options
+                .insert("neodesk-telemetry-sequence".to_owned(), "11".to_owned());
+            true
+        });
+
+        let stored: LocalConfig = confy::load_path(&path).unwrap();
+        assert_eq!(local_option(&stored, "lang").as_deref(), Some("de"));
+        assert_eq!(local_option(&stored, "theme").as_deref(), Some("dark"));
+        assert_eq!(
+            local_option(&stored, "neodesk-telemetry-sequence").as_deref(),
+            Some("11")
+        );
+        assert_eq!(local_option(&server, "lang").as_deref(), Some("de"));
+
+        // The window's next setting keeps the server process's sequence.
+        change_local_config_file(&path, &window, |c| {
+            c.fav = vec!["123456789".to_owned()];
+            true
+        });
+        let stored: LocalConfig = confy::load_path(&path).unwrap();
+        assert_eq!(
+            local_option(&stored, "neodesk-telemetry-sequence").as_deref(),
+            Some("11")
+        );
+        assert_eq!(local_option(&stored, "theme").as_deref(), Some("dark"));
+        assert_eq!(stored.fav, vec!["123456789".to_owned()]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Without a file to read, a change starts from the process's own copy.
+    #[test]
+    fn test_local_config_change_without_a_file_keeps_memory() {
+        let path = local_config_test_file("no-file");
+        let mut memory = LocalConfig::default();
+        memory.options.insert("lang".to_owned(), "de".to_owned());
+        let kept = change_local_config_file(&path, &memory, |c| {
+            c.options.insert("theme".to_owned(), "dark".to_owned());
+            true
+        });
+        assert_eq!(local_option(&kept, "lang").as_deref(), Some("de"));
+        let stored: LocalConfig = confy::load_path(&path).unwrap();
+        assert_eq!(local_option(&stored, "lang").as_deref(), Some("de"));
+        assert_eq!(local_option(&stored, "theme").as_deref(), Some("dark"));
+
+        // No change, nothing stored.
+        let other = local_config_test_file("no-change");
+        change_local_config_file(&other, &memory, |_| false);
+        assert!(!other.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(other.parent().unwrap());
     }
 
     /// Even an empty `LocalConfig` must produce valid TOML — this is the state
