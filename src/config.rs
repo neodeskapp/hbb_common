@@ -765,7 +765,8 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
         let owner = owner_to_keep(&path);
         confy::store_path_perms(&path, cfg, fs::Permissions::from_mode(0o600))?;
         if let Some((uid, gid)) = owner {
-            std::os::unix::fs::chown(&path, Some(uid), Some(gid))?;
+            // The file itself, never what a link put in its place points to
+            std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
         }
         Ok(())
     }
