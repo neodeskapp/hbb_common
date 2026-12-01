@@ -423,6 +423,13 @@ mod tests {
 
     #[test]
     fn test_check_ws() {
+        // The options are process-wide and config tests running meanwhile
+        // replace them: hold their lock and start from the defaults
+        let _lock = crate::config::tests::CONFIG_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _state =
+            crate::config::tests::ConfigStateTestGuard::new(Config::default(), Default::default());
         // enable websocket
         Config::set_option(keys::OPTION_ALLOW_WEBSOCKET.to_string(), "Y".to_string());
 
