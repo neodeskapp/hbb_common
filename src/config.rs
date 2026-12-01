@@ -4028,12 +4028,14 @@ impl Status {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
-    static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Held by every test that changes the process-wide config, also in
+    /// other modules (websocket.rs): tests run in parallel.
+    pub(crate) static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    struct ConfigStateTestGuard {
+    pub(crate) struct ConfigStateTestGuard {
         original_config: Config,
         original_hard_settings: HashMap<String, String>,
     }
@@ -4044,7 +4046,7 @@ mod tests {
     }
 
     impl ConfigStateTestGuard {
-        fn new(config: Config, hard_settings: HashMap<String, String>) -> Self {
+        pub(crate) fn new(config: Config, hard_settings: HashMap<String, String>) -> Self {
             let original_config = Config::get();
             let original_hard_settings = HARD_SETTINGS.read().unwrap().clone();
             *CONFIG.write().unwrap() = config;
