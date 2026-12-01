@@ -762,16 +762,40 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        Ok(confy::store_path_perms(
-            path,
-            cfg,
-            fs::Permissions::from_mode(0o600),
-        )?)
+        let owner = owner_to_keep(&path);
+        confy::store_path_perms(&path, cfg, fs::Permissions::from_mode(0o600))?;
+        if let Some((uid, gid)) = owner {
+            // The file itself, never what a link put in its place points to
+            std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
+        }
+        Ok(())
     }
     #[cfg(windows)]
     {
         Ok(confy::store_path(path, cfg)?)
     }
+}
+
+/// The owner a settings file keeps when root stores it. `sudo neodesk
+/// --option ...` keeps the person's HOME on macOS, so root stores the
+/// person's files; written anew they would be root's with mode 0600, which
+/// the person's own processes can't read: they start with empty settings
+/// and hand those to the service. The file's owner, or for a new file its
+/// folder's; None when this process is not root or the file is root's.
+#[cfg(not(windows))]
+fn owner_to_keep(path: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() } as u32;
+    let meta = fs::metadata(path)
+        .ok()
+        .or_else(|| fs::metadata(path.parent()?).ok());
+    kept_owner(euid, meta.map(|meta| (meta.uid(), meta.gid())))
+}
+
+/// See [`owner_to_keep`]: `owner` is (uid, gid) of the file or its folder.
+#[cfg(not(windows))]
+fn kept_owner(euid: u32, owner: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    owner.filter(|(uid, _)| euid == 0 && *uid != 0)
 }
 
 /// The ID stock RustDesk derives from a MAC address.
@@ -5660,5 +5684,42 @@ pub(crate) mod tests {
         let non_service_root = Config::ipc_path_for_uid(ROOT_UID, "");
         let non_service_user = Config::ipc_path_for_uid(USER_UID, "");
         assert_ne!(non_service_root, non_service_user);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_root_process_keeps_the_owner_of_a_settings_file() {
+        // Root storing a person's file keeps it theirs, root's stays root's
+        assert_eq!(kept_owner(0, Some((501, 20))), Some((501, 20)));
+        assert_eq!(kept_owner(0, Some((0, 0))), None);
+        assert_eq!(kept_owner(501, Some((501, 20))), None);
+        assert_eq!(kept_owner(0, None), None);
+    }
+
+    /// Needs root: `sudo` the test binary with this test's name.
+    #[test]
+    #[cfg(not(windows))]
+    fn store_path_as_root_leaves_the_file_to_its_owner() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let nobody = 65534;
+        let dir = std::env::temp_dir().join(format!("nd-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        chown(&dir, Some(nobody), Some(nobody)).unwrap();
+        let file = dir.join("NeoDesk Desktop2.toml");
+        fs::write(&file, "serial = 0\n").unwrap();
+        chown(&file, Some(nobody), Some(nobody)).unwrap();
+        let new = dir.join("NeoDesk Desktop_local.toml");
+        store_path(file.clone(), Config2::default()).unwrap();
+        store_path(new.clone(), LocalConfig::default()).unwrap();
+        for path in [&file, &new] {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (nobody, nobody), "{path:?}");
+            assert_eq!(meta.mode() & 0o777, 0o600, "{path:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
