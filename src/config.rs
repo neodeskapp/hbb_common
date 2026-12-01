@@ -2728,6 +2728,14 @@ pub struct LocalConfig {
     // Various data for flutter ui
     #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
     ui_flutter: HashMap<String, String>,
+    // The keys of `options` and `ui_flutter` this process set. Another
+    // process of the client writes the same file (the `--server` of the
+    // same user on Linux and macOS): a save keeps every other key as the
+    // file has it, so neither process drops or rolls back the other's.
+    #[serde(skip)]
+    own_options: HashSet<String>,
+    #[serde(skip)]
+    own_ui_flutter: HashSet<String>,
 }
 
 impl LocalConfig {
@@ -2736,7 +2744,34 @@ impl LocalConfig {
     }
 
     fn store(&self) {
-        Config::store_(self, "_local");
+        Config::store_(&self.merged_into(Self::load()), "_local");
+    }
+
+    /// What a save writes over `on_disk`, the file as it is now: this
+    /// process's fields, and in `options` and `ui_flutter` the keys this
+    /// process set (removals included) over the file's.
+    fn merged_into(&self, on_disk: LocalConfig) -> LocalConfig {
+        fn merge(
+            mut disk: HashMap<String, String>,
+            mine: &HashMap<String, String>,
+            own: &HashSet<String>,
+        ) -> HashMap<String, String> {
+            for k in own {
+                match mine.get(k) {
+                    Some(v) => {
+                        disk.insert(k.clone(), v.clone());
+                    }
+                    None => {
+                        disk.remove(k);
+                    }
+                }
+            }
+            disk
+        }
+        let mut out = self.clone();
+        out.options = merge(on_disk.options, &self.options, &self.own_options);
+        out.ui_flutter = merge(on_disk.ui_flutter, &self.ui_flutter, &self.own_ui_flutter);
+        out
     }
 
     pub fn get_kb_layout_type() -> String {
@@ -2818,6 +2853,7 @@ impl LocalConfig {
         if !is_option_can_save(&OVERWRITE_LOCAL_SETTINGS, &k, &DEFAULT_LOCAL_SETTINGS, &v) {
             let mut config = LOCAL_CONFIG.write().unwrap();
             if config.options.remove(&k).is_some() {
+                config.own_options.insert(k);
                 config.store();
             }
             return;
@@ -2826,12 +2862,14 @@ impl LocalConfig {
         // The custom client will explictly set "default" as the default language.
         let is_custom_client_default_lang = k == keys::OPTION_LANGUAGE && v == "default";
         if is_custom_client_default_lang {
+            config.own_options.insert(k.clone());
             config.options.insert(k, "".to_owned());
             config.store();
             return;
         }
         let v2 = if v.is_empty() { None } else { Some(&v) };
         if v2 != config.options.get(&k) {
+            config.own_options.insert(k.clone());
             if v2.is_none() {
                 config.options.remove(&k);
             } else {
@@ -2855,6 +2893,7 @@ impl LocalConfig {
         let mut config = LOCAL_CONFIG.write().unwrap();
         let v2 = if v.is_empty() { None } else { Some(&v) };
         if v2 != config.ui_flutter.get(&k) {
+            config.own_ui_flutter.insert(k.clone());
             if v2.is_none() {
                 config.ui_flutter.remove(&k);
             } else {
@@ -3985,6 +4024,81 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+
+    fn local(options: &[(&str, &str)]) -> LocalConfig {
+        LocalConfig {
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    // The window and the --server of the same user write one _local file.
+    // A save wrote this process's whole copy: the server's telemetry
+    // counter dropped the window's sign-in (access_token), so the account
+    // was gone after a restart, and the window's stale copy could roll the
+    // server's counter back.
+    #[test]
+    fn a_local_save_keeps_the_other_process_keys() {
+        // The window signed in; the file has its token and an older counter.
+        let on_disk = local(&[
+            ("access_token", "tok"),
+            ("user_info", "{}"),
+            ("neodesk-telemetry-sequence", "40"),
+        ]);
+        // The server process loaded the file before the sign-in and counts on.
+        let mut server = local(&[("neodesk-telemetry-sequence", "39")]);
+        server
+            .options
+            .insert("neodesk-telemetry-sequence".into(), "41".into());
+        server.own_options.insert("neodesk-telemetry-sequence".into());
+        let saved = server.merged_into(on_disk);
+        assert_eq!(
+            saved.options.get("access_token").map(String::as_str),
+            Some("tok")
+        );
+        assert_eq!(saved.options.get("user_info").map(String::as_str), Some("{}"));
+        assert_eq!(
+            saved
+                .options
+                .get("neodesk-telemetry-sequence")
+                .map(String::as_str),
+            Some("41")
+        );
+
+        // The window, with a stale counter in its copy, signs out: the token
+        // goes, the server's counter stays.
+        let mut window = local(&[("neodesk-telemetry-sequence", "12")]);
+        window.own_options.insert("access_token".into());
+        window.own_options.insert("user_info".into());
+        let saved = window.merged_into(saved);
+        assert_eq!(saved.options.get("access_token"), None);
+        assert_eq!(saved.options.get("user_info"), None);
+        assert_eq!(
+            saved
+                .options
+                .get("neodesk-telemetry-sequence")
+                .map(String::as_str),
+            Some("41")
+        );
+
+        // Flutter options follow the same rule; plain fields are this process's.
+        let mut disk = local(&[]);
+        disk.ui_flutter.insert("peer-tab-index".into(), "3".into());
+        let mut mine = local(&[]);
+        mine.ui_flutter.insert("theme".into(), "dark".into());
+        mine.own_ui_flutter.insert("theme".into());
+        mine.remote_id = "123".into();
+        let saved = mine.merged_into(disk);
+        assert_eq!(
+            saved.ui_flutter.get("peer-tab-index").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(saved.ui_flutter.get("theme").map(String::as_str), Some("dark"));
+        assert_eq!(saved.remote_id, "123");
+    }
 
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
