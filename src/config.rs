@@ -4064,7 +4064,7 @@ pub(crate) mod tests {
         original_hard_settings: HashMap<String, String>,
     }
 
-    struct ConfigFileRestoreGuard {
+    pub(crate) struct ConfigFileRestoreGuard {
         path: PathBuf,
         original_content: Option<Vec<u8>>,
     }
@@ -4090,7 +4090,7 @@ pub(crate) mod tests {
     }
 
     impl ConfigFileRestoreGuard {
-        fn new(path: PathBuf) -> Self {
+        pub(crate) fn new(path: PathBuf) -> Self {
             let original_content = fs::read(&path).ok();
             Self {
                 path,
@@ -4725,10 +4725,10 @@ pub(crate) mod tests {
     }
 
     /// Puts CONFIG2 back as it was after a test.
-    struct Config2StateGuard(Config2);
+    pub(crate) struct Config2StateGuard(Config2);
 
     impl Config2StateGuard {
-        fn new(config: Config2) -> Self {
+        pub(crate) fn new(config: Config2) -> Self {
             Self(std::mem::replace(&mut *CONFIG2.write().unwrap(), config))
         }
     }
