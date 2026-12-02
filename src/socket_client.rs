@@ -278,12 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_nat64() {
-        test_nat64_async();
-    }
-
-    #[tokio::main(flavor = "current_thread")]
-    async fn test_nat64_async() {
+    fn test_ipv4_to_ipv6() {
         assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), true), "1.1.1.1");
         assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), false), "1.1.1.1.nip.io");
         assert_eq!(
@@ -294,6 +289,22 @@ mod tests {
             ipv4_to_ipv6("rustdesk.com".to_owned(), false),
             "rustdesk.com"
         );
+    }
+
+    // Takes a host whose first answer for rustdesk.com is IPv6 for an
+    // IPv6-only network behind NAT64, where nip.io's name answers with a
+    // NAT64 address. A dual-stack host (GitHub's runners, most sandboxes)
+    // gets IPv6 first without one and fails, so it runs only on request, on
+    // a network with a NAT64 resolver:
+    // cargo test --lib -- --ignored socket_client::tests::test_nat64
+    #[test]
+    #[ignore = "needs an IPv6-only network with a NAT64 resolver"]
+    fn test_nat64() {
+        test_nat64_async();
+    }
+
+    #[tokio::main(flavor = "current_thread")]
+    async fn test_nat64_async() {
         if ("rustdesk.com:80")
             .to_socket_addrs()
             .unwrap()
