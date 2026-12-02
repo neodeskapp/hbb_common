@@ -664,6 +664,12 @@ impl Config2 {
         if !Config::holds_secrets() {
             // A copy an older version stored stays in the file only (L442)
             remove_secret_options(&mut config.options);
+            // The unlock PIN leaves the file too: the holder checks it
+            // (neodeskapp/neodesk#439)
+            if !config.unlock_pin.is_empty() {
+                config.unlock_pin.clear();
+                store = true;
+            }
         }
         if store {
             config.store();
@@ -688,6 +694,10 @@ impl Config2 {
                 keep_encrypted_storage_if_plaintext_unchanged(&socks.password, stored_password);
             config.socks = Some(socks);
         }
+        if !Config::holds_secrets() {
+            // A process that does not hold the secrets stores no unlock PIN
+            config.unlock_pin.clear();
+        }
         config.unlock_pin =
             keep_encrypted_storage_if_plaintext_unchanged(&config.unlock_pin, &stored.unlock_pin);
         if !Config::holds_secrets() {
@@ -704,6 +714,7 @@ impl Config2 {
     pub fn set(mut cfg: Config2) -> bool {
         if !Config::holds_secrets() {
             remove_secret_options(&mut cfg.options);
+            cfg.unlock_pin.clear();
         }
         let mut lock = CONFIG2.write().unwrap();
         if *lock == cfg {
@@ -715,18 +726,25 @@ impl Config2 {
     }
 
     /// This process's config2 for another process of the client, without the
-    /// secret options: they never leave the process that holds them over
-    /// IPC (L442).
+    /// secret options and the unlock PIN: they never leave the process that
+    /// holds them over IPC (L442). The holder checks a PIN itself, so a
+    /// process that reads the PIN can't unlock the settings with it
+    /// (neodeskapp/neodesk#439).
     pub fn get_for_other_process() -> Config2 {
         let mut config = Self::get();
         remove_secret_options(&mut config.options);
+        config.unlock_pin.clear();
         config
     }
 
     /// Takes a config2 another process of the client sent and keeps this
-    /// process's secret options, whatever the config2 sent carries (L442).
+    /// process's secret options and unlock PIN, whatever the config2 sent
+    /// carries (L442).
     pub fn set_from_other_process(mut cfg: Config2) -> bool {
-        keep_secret_options(&mut cfg.options, &CONFIG2.read().unwrap().options);
+        let own = CONFIG2.read().unwrap();
+        keep_secret_options(&mut cfg.options, &own.options);
+        cfg.unlock_pin = own.unlock_pin.clone();
+        drop(own);
         Self::set(cfg)
     }
 }
@@ -1506,7 +1524,17 @@ impl Config {
             config.key_pair = Default::default();
             config.password.clear();
             drop(config);
-            remove_secret_options(&mut CONFIG2.write().unwrap().options);
+            let mut config2 = CONFIG2.write().unwrap();
+            remove_secret_options(&mut config2.options);
+            config2.unlock_pin.clear();
+            // The holder keeps the unlock PIN and checks it; a copy an
+            // older version stored here leaves the file at once
+            // (neodeskapp/neodesk#439)
+            let mut stored = Config::load_::<Config2>("2");
+            if !stored.unlock_pin.is_empty() {
+                stored.unlock_pin.clear();
+                Config::store_(&stored, "2");
+            }
         }
     }
 
@@ -1566,7 +1594,8 @@ impl Config {
             let mut stored = Config::load_::<Config2>("2");
             let before = stored.options.len();
             remove_secret_options(&mut stored.options);
-            if stored.options.len() != before {
+            if stored.options.len() != before || !stored.unlock_pin.is_empty() {
+                stored.unlock_pin.clear();
                 Config::store_(&stored, "2");
                 removed = true;
             }
@@ -2171,8 +2200,10 @@ impl Config {
         CONFIG2.read().unwrap().unlock_pin.clone()
     }
 
+    /// Sets the unlock PIN in the process that holds the device's secrets;
+    /// another process keeps none (neodeskapp/neodesk#439).
     pub fn set_unlock_pin(pin: &str) {
-        if Self::is_disable_unlock_pin() {
+        if Self::is_disable_unlock_pin() || !Self::holds_secrets() {
             return;
         }
         let mut config = CONFIG2.write().unwrap();
@@ -5000,6 +5031,68 @@ pub(crate) mod tests {
         assert!(!Config::adopt_permanent_password_if_none(&first.0, &first.1));
         assert!(!Config::adopt_secret_option_if_none(keys::OPTION_2FA, "first-2fa"));
         assert!(Config::secrets_in_files().is_none());
+    }
+
+    // The unlock PIN stays with the process that holds the device's
+    // secrets, which checks it: the person's processes never get it over
+    // IPC and keep no copy, so none of them can read it and unlock the
+    // settings with it (neodeskapp/neodesk#439)
+    #[test]
+    fn test_the_unlock_pin_stays_with_the_holder() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _holder_guard = SecretsHolderGuard;
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+        Config::store_(&Config2::default(), "2");
+
+        Config::set_unlock_pin("4321");
+        assert_eq!(Config::get_unlock_pin(), "4321");
+        assert_eq!(
+            Config2::get_for_other_process().unlock_pin,
+            "",
+            "the config2 for another process carries the unlock PIN"
+        );
+        let mut sent = Config2::get_for_other_process();
+        sent.unlock_pin = "0000".to_owned();
+        Config2::set_from_other_process(sent);
+        assert_eq!(
+            Config::get_unlock_pin(),
+            "4321",
+            "a config2 from another process changed the unlock PIN"
+        );
+        Config2::set_from_other_process(Config2::get_for_other_process());
+        assert_eq!(
+            Config::get_unlock_pin(),
+            "4321",
+            "a config2 from another process removed the unlock PIN"
+        );
+
+        // A copy an older version left in the person's profile leaves it
+        let mut stored = Config2::default();
+        stored.unlock_pin = "4321".to_owned();
+        Config::store_(&stored, "2");
+        Config::set_holds_secrets(false);
+        assert_eq!(Config::get_unlock_pin(), "", "the PIN stayed in memory");
+        assert_eq!(
+            Config::load_::<Config2>("2").unlock_pin,
+            "",
+            "the PIN stayed in the file"
+        );
+        Config::store_(&stored, "2");
+        *CONFIG2.write().unwrap() = Config2::load();
+        assert_eq!(Config::get_unlock_pin(), "", "loading kept the PIN");
+        assert_eq!(Config::load_::<Config2>("2").unlock_pin, "");
+
+        // And it takes none
+        Config::set_unlock_pin("5678");
+        let mut synced = Config2::get();
+        synced.unlock_pin = "5678".to_owned();
+        Config2::set(synced);
+        assert_eq!(Config::get_unlock_pin(), "");
+        assert_eq!(Config::load_::<Config2>("2").unlock_pin, "");
     }
 
     #[test]
