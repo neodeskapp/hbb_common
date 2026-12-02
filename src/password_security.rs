@@ -578,6 +578,11 @@ mod test {
         use std::convert::TryInto;
 
         let uuid = crate::get_uuid();
+        // The config tests change the key pair and the config file meanwhile;
+        // a key made here would be stored into theirs
+        let _lock = crate::config::tests::config_state_test_lock();
+        let _key_guard =
+            crate::config::tests::KeyPairCacheGuard::holding(crate::config::tests::test_key_pair());
         let pk = crate::config::Config::get_key_pair().1;
 
         // Ensure uuid != pk, otherwise fallback branch won't be tested
@@ -613,6 +618,11 @@ mod test {
         use std::convert::TryInto;
 
         let uuid = crate::get_uuid();
+        // The config tests change the key pair and the config file meanwhile;
+        // a key made here would be stored into theirs
+        let _lock = crate::config::tests::config_state_test_lock();
+        let _key_guard =
+            crate::config::tests::KeyPairCacheGuard::holding(crate::config::tests::test_key_pair());
         let pk = crate::config::Config::get_key_pair().1;
 
         if uuid == pk {

@@ -4059,6 +4059,14 @@ pub(crate) mod tests {
     /// other modules (websocket.rs): tests run in parallel.
     pub(crate) static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Takes [`CONFIG_STATE_TEST_LOCK`], also after a test failed while
+    /// holding it, so one failure doesn't fail the other config tests.
+    pub(crate) fn config_state_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        CONFIG_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     pub(crate) struct ConfigStateTestGuard {
         original_config: Config,
         original_hard_settings: HashMap<String, String>,
@@ -4117,7 +4125,7 @@ pub(crate) mod tests {
         hard_settings: HashMap<String, String>,
         test: impl FnOnce() -> R,
     ) -> R {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _state_guard = ConfigStateTestGuard::new(config, hard_settings);
         test()
     }
@@ -4434,7 +4442,7 @@ pub(crate) mod tests {
     // still stored and still lets the other side in.
     #[test]
     fn test_short_permanent_password_is_stored_and_verifies() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let short = "12345";
@@ -4625,7 +4633,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_config2_store_keeps_existing_unlock_pin_when_pin_is_unchanged() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file_("2"));
         let pin = "123456";
         let original_unlock_pin =
@@ -4648,11 +4656,19 @@ pub(crate) mod tests {
     }
 
     /// Takes the cached key pair for a test and puts it back afterwards.
-    struct KeyPairCacheGuard(Option<KeyPair>);
+    /// Empties the cached key pair for a test and puts it back after.
+    pub(crate) struct KeyPairCacheGuard(Option<KeyPair>);
 
     impl KeyPairCacheGuard {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(KEY_PAIR.lock().unwrap().take())
+        }
+
+        /// Caches `key_pair` for the test, so Config::get_key_pair neither
+        /// makes a key nor stores one in the config file the other config
+        /// tests use.
+        pub(crate) fn holding(key_pair: KeyPair) -> Self {
+            Self(KEY_PAIR.lock().unwrap().replace(key_pair))
         }
     }
 
@@ -4668,7 +4684,7 @@ pub(crate) mod tests {
     // stores its config, the key pair must stay in the file (L438).
     #[test]
     fn test_store_keeps_a_key_pair_another_process_wrote() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let mut joined = Config::default();
@@ -4687,7 +4703,7 @@ pub(crate) mod tests {
     #[test]
     fn test_a_new_key_pair_is_stored_unconfirmed() {
         use std::time::{Duration, Instant};
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _key_guard = KeyPairCacheGuard::new();
         let mut confirmed = Config::default();
@@ -4740,7 +4756,7 @@ pub(crate) mod tests {
     }
 
     /// A key pair made for the test; nothing prints it.
-    fn test_key_pair() -> KeyPair {
+    pub(crate) fn test_key_pair() -> KeyPair {
         let (pk, sk) = sign::gen_keypair();
         (sk.0.to_vec(), pk.0.to_vec())
     }
@@ -4789,7 +4805,7 @@ pub(crate) mod tests {
     // service holds the secrets (L442).
     #[test]
     fn test_a_process_that_does_not_hold_the_secrets_never_keeps_them() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let _key_guard = KeyPairCacheGuard::new();
@@ -4880,7 +4896,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_the_secrets_leave_the_files_of_a_process_that_does_not_hold_them() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let _key_guard = KeyPairCacheGuard::new();
@@ -4927,7 +4943,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_the_holder_takes_handed_over_secrets_only_when_it_has_none() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let _key_guard = KeyPairCacheGuard::new();
@@ -4988,7 +5004,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_a_config_for_or_from_another_process_does_not_move_the_secrets() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let _key_guard = KeyPairCacheGuard::new();
@@ -5139,7 +5155,7 @@ pub(crate) mod tests {
     // kept): the service keeps its whole config (L488).
     #[test]
     fn test_an_install_keeps_the_config_of_a_service_that_holds_a_key() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let mut service = Config::default();
@@ -5181,7 +5197,7 @@ pub(crate) mod tests {
     // device the server knows stays the same (adopt if none).
     #[test]
     fn test_a_first_install_takes_the_portable_run_s_config() {
-        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _guard = config_state_test_lock();
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let mut service = Config::default();
@@ -5412,6 +5428,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_overwrite_settings() {
+        let _guard = config_state_test_lock();
         DEFAULT_SETTINGS
             .write()
             .unwrap()
