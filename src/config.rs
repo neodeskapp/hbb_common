@@ -1694,6 +1694,37 @@ impl Config {
         Self::set(cfg)
     }
 
+    /// Puts this process's ID, stored permanent password and salt into
+    /// `sent`, and its unlock PIN and proxy into `sent2`, in place of what
+    /// another process sent: the settings of a config that need the rights
+    /// of Unlock (neodeskapp/neodesk#542). True when the config sent had
+    /// another value for any of them.
+    pub fn keep_locked_fields(sent: &mut Config, sent2: &mut Config2) -> bool {
+        let mut kept = false;
+        let own = CONFIG.read().unwrap();
+        if sent.id != own.id || sent.enc_id != own.enc_id {
+            sent.id = own.id.clone();
+            sent.enc_id = own.enc_id.clone();
+            kept = true;
+        }
+        if sent.password != own.password || sent.salt != own.salt {
+            sent.password = own.password.clone();
+            sent.salt = own.salt.clone();
+            kept = true;
+        }
+        drop(own);
+        let own2 = CONFIG2.read().unwrap();
+        if sent2.unlock_pin != own2.unlock_pin {
+            sent2.unlock_pin = own2.unlock_pin.clone();
+            kept = true;
+        }
+        if sent2.socks != own2.socks {
+            sent2.socks = own2.socks.clone();
+            kept = true;
+        }
+        kept
+    }
+
     /// Takes the config the person's server process sends the root service
     /// on Linux and macOS. It keeps the root service's key pair; only while
     /// the root service has none does the key pair sent become its key, on a
@@ -5093,6 +5124,58 @@ pub(crate) mod tests {
         Config2::set(synced);
         assert_eq!(Config::get_unlock_pin(), "");
         assert_eq!(Config::load_::<Config2>("2").unlock_pin, "");
+    }
+
+    // What the root service on Linux and macOS keeps of a config the
+    // person's processes send it, without the rights of Unlock
+    // (neodeskapp/neodesk#542)
+    #[test]
+    fn test_the_locked_fields_stay_as_this_process_has_them() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+        Config::set_id("123456789");
+        Config::set_unlock_pin("4321");
+        let own_password = test_permanent_password("own-password");
+        Config::set_permanent_password_storage_for_sync(&own_password.0, &own_password.1).unwrap();
+
+        let mut sent = Config::get();
+        let mut sent2 = Config2::get();
+        assert!(
+            !Config::keep_locked_fields(&mut sent, &mut sent2),
+            "nothing was changed"
+        );
+
+        let planted = test_permanent_password("planted-password");
+        sent.id = "987654321".to_owned();
+        sent.password = planted.0.clone();
+        sent.salt = planted.1.clone();
+        sent.key_confirmed = !sent.key_confirmed;
+        sent2.unlock_pin = "0000".to_owned();
+        sent2.socks = Some(Socks5Server {
+            proxy: "socks5://evil.example:1080".to_owned(),
+            ..Default::default()
+        });
+        sent2
+            .options
+            .insert("custom-rendezvous-server".to_owned(), "x".to_owned());
+        assert!(Config::keep_locked_fields(&mut sent, &mut sent2));
+        assert_eq!(sent.id, "123456789", "the ID changed");
+        assert!(
+            sent.password == own_password.0 && sent.salt == own_password.1,
+            "the password changed"
+        );
+        assert_eq!(sent2.unlock_pin, "4321", "the unlock PIN changed");
+        assert_eq!(sent2.socks, None, "the proxy changed");
+        // The rest is the caller's to decide
+        assert_eq!(sent.key_confirmed, !Config::get().key_confirmed);
+        assert_eq!(
+            sent2.options.get("custom-rendezvous-server").map(String::as_str),
+            Some("x")
+        );
     }
 
     #[test]
