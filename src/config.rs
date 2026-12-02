@@ -93,6 +93,9 @@ lazy_static::lazy_static! {
 /// [`Config::set_holds_secrets`].
 static SECRETS_HOLDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// A Unix desktop host receives its secrets from the root service.
+static MEMORY_SECRETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Options that hold a secret of the device: the 2FA secret. Like the key
 /// pair and the stored permanent password, they stay in the process that
 /// holds the device's secrets (L442).
@@ -661,8 +664,8 @@ impl Config2 {
             decrypt_str_or_original(&config.unlock_pin, PASSWORD_ENC_VERSION);
         config.unlock_pin = unlock_pin;
         store |= store2;
-        if !Config::holds_secrets() {
-            // A copy an older version stored stays in the file only (L442)
+        if !Config::holds_secrets() || Config::secrets_in_memory() {
+            // A copy an older version stored stays in the file until migration
             remove_secret_options(&mut config.options);
             // The unlock PIN leaves the file too: the holder checks it
             // (neodeskapp/neodesk#439)
@@ -694,13 +697,19 @@ impl Config2 {
                 keep_encrypted_storage_if_plaintext_unchanged(&socks.password, stored_password);
             config.socks = Some(socks);
         }
-        if !Config::holds_secrets() {
+        if Config::secrets_in_memory() {
+            config.unlock_pin = stored.unlock_pin.clone();
+        } else if !Config::holds_secrets() {
             // A process that does not hold the secrets stores no unlock PIN
             config.unlock_pin.clear();
         }
-        config.unlock_pin =
-            keep_encrypted_storage_if_plaintext_unchanged(&config.unlock_pin, &stored.unlock_pin);
-        if !Config::holds_secrets() {
+        if !Config::secrets_in_memory() {
+            config.unlock_pin = keep_encrypted_storage_if_plaintext_unchanged(
+                &config.unlock_pin,
+                &stored.unlock_pin,
+            );
+        }
+        if !Config::holds_secrets() || Config::secrets_in_memory() {
             // The file's secret options stay as they are (L442)
             keep_secret_options(&mut config.options, &stored.options);
         }
@@ -747,6 +756,41 @@ impl Config2 {
         drop(own);
         Self::set(cfg)
     }
+}
+
+/// Keep the profile's timestamp so sanitizing a backup does not make
+/// it newer than the active profile in the app rename migration.
+fn strip_profile_file<T>(path: PathBuf, strip: impl FnOnce(&mut T) -> bool) -> bool
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug,
+{
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut stored = load_path::<T>(path.clone());
+    if !strip(&mut stored) {
+        return false;
+    }
+    if let Err(err) = store_path(path.clone(), stored) {
+        log::error!(
+            "Failed to remove legacy device secrets from '{}': {err}",
+            path.display()
+        );
+        return false;
+    }
+    if let Err(err) = filetime::set_file_mtime(
+        &path,
+        filetime::FileTime::from_last_modification_time(&meta),
+    ) {
+        log::warn!(
+            "Failed to retain the timestamp of '{}': {err}",
+            path.display()
+        );
+    }
+    true
 }
 
 fn keep_encrypted_storage_if_plaintext_unchanged(plain: &str, stored: &str) -> String {
@@ -857,8 +901,8 @@ impl Config {
 
     fn load() -> Config {
         let mut config = Config::load_::<Config>("");
-        if !Self::holds_secrets() {
-            // Copies an older version stored stay in the file only (L442)
+        if !Self::holds_secrets() || Self::secrets_in_memory() {
+            // Copies an older version stored stay in the file until migration
             config.key_pair = Default::default();
             config.password.clear();
         }
@@ -976,7 +1020,7 @@ impl Config {
 
     fn store(&self) {
         let mut config = self.clone();
-        if Self::holds_secrets() {
+        if Self::holds_secrets() && !Self::secrets_in_memory() {
             Self::prepare_config_for_store(&mut config);
             if config.key_pair.0.is_empty() {
                 // Another process of this client (a join run as `--join`) can
@@ -1456,8 +1500,8 @@ impl Config {
         if let Some(p) = lock.as_ref() {
             return p.clone();
         }
-        if !Self::holds_secrets() {
-            // Another process holds the device's key (L442)
+        if !Self::holds_secrets() || Self::secrets_in_memory() {
+            // The installed desktop waits for the key from the root service.
             return Default::default();
         }
         let mut config = Config::load_::<Config>("");
@@ -1538,6 +1582,58 @@ impl Config {
         }
     }
 
+    /// Set before the installed Unix host starts reading config. The
+    /// caller must install a root service snapshot before accepting sessions.
+    pub fn hold_service_secrets_in_memory() {
+        MEMORY_SECRETS.store(true, std::sync::atomic::Ordering::SeqCst);
+        *KEY_PAIR.lock().unwrap() = None;
+        let mut config = CONFIG.write().unwrap();
+        config.key_pair = Default::default();
+        config.password.clear();
+        drop(config);
+        let mut config2 = CONFIG2.write().unwrap();
+        remove_secret_options(&mut config2.options);
+        config2.unlock_pin.clear();
+    }
+
+    pub fn secrets_in_memory() -> bool {
+        MEMORY_SECRETS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Install a snapshot received over the authenticated service connection.
+    /// A missing or malformed key leaves the host waiting for the service.
+    pub fn set_service_config(config: Config, config2: Config2) -> bool {
+        if !Self::secrets_in_memory() || !is_ed25519_key_pair(&config.key_pair) {
+            return false;
+        }
+        *KEY_PAIR.lock().unwrap() = Some(config.key_pair.clone());
+        Self::set(config);
+        Config2::set(config2);
+        true
+    }
+
+    /// Provide the session host only with an identity that can survive a
+    /// restart of the service. First-start key generation also stores
+    /// asynchronously, so ensure it is on disk before lending it out.
+    pub fn get_service_config() -> Option<Config> {
+        let key = Self::get_key_pair();
+        if key.0.is_empty() {
+            return None;
+        }
+        let mut config = CONFIG.write().unwrap();
+        let stored = Self::load_::<Config>("");
+        if stored.key_pair != key || config.key_pair != key {
+            config.key_pair = key.clone();
+            config.key_confirmed = false;
+            config.keys_confirmed.clear();
+            config.store();
+            if Self::load_::<Config>("").key_pair != key {
+                return None;
+            }
+        }
+        Some(config.clone())
+    }
+
     /// The holder's public key, for a process that does not hold the key.
     pub fn set_holder_public_key(public_key: Vec<u8>) {
         if Self::holds_secrets() || public_key.len() != sign::PUBLICKEYBYTES {
@@ -1570,37 +1666,65 @@ impl Config {
         (!secrets.is_empty()).then_some(secrets)
     }
 
-    /// Takes the secrets out of the config files of a process that does not
-    /// hold them and leaves the rest of the files as they are. False in the
-    /// holder, or when the files hold no secret.
+    /// Takes the old secrets out of a user profile after the service has
+    /// acknowledged them. Processes that persist the secrets keep them.
     pub fn remove_secrets_from_files() -> bool {
-        if Self::holds_secrets() {
+        if Self::holds_secrets() && !Self::secrets_in_memory() {
             return false;
         }
-        let mut removed = false;
-        {
-            // Holding CONFIG keeps this process's own stores out meanwhile
+        // A renamed NeoDesk app can have a second copy in its previous
+        // profile, because the rename copies the settings for rollback.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let previous = if Self::secrets_in_memory() {
+            let app_name = APP_NAME.read().unwrap();
+            app_rename::old_app_name(&app_name).and_then(|name| {
+                #[cfg(target_os = "macos")]
+                let org = ORG.read().unwrap().clone();
+                #[cfg(target_os = "linux")]
+                let org = "";
+                let old = directories_next::ProjectDirs::from("", &org, name)?;
+                let dir = patch(old.config_dir().to_path_buf());
+                Some((
+                    dir.join(format!("{name}.toml")),
+                    dir.join(format!("{name}2.toml")),
+                ))
+            })
+        } else {
+            None
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let removed = previous.map_or(false, |(config, settings)| {
+            Self::strip_profile_secrets(config, settings)
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let removed = false;
+
+        Self::strip_profile_secrets(Config::file(), Config2::file()) | removed
+    }
+
+    fn strip_profile_secrets(config: PathBuf, settings: PathBuf) -> bool {
+        let config_removed = {
             let _config = CONFIG.write().unwrap();
-            let mut stored = Config::load_::<Config>("");
-            if stored.key_pair != KeyPair::default() || !stored.password.is_empty() {
+            strip_profile_file::<Config>(config, |stored| {
+                if stored.key_pair == KeyPair::default() && stored.password.is_empty() {
+                    return false;
+                }
                 stored.key_pair = Default::default();
                 stored.password.clear();
-                Config::store_(&stored, "");
-                removed = true;
-            }
-        }
-        {
-            let _config2 = CONFIG2.write().unwrap();
-            let mut stored = Config::load_::<Config2>("2");
-            let before = stored.options.len();
-            remove_secret_options(&mut stored.options);
-            if stored.options.len() != before || !stored.unlock_pin.is_empty() {
+                true
+            })
+        };
+        let settings_removed = {
+            let _settings = CONFIG2.write().unwrap();
+            strip_profile_file::<Config2>(settings, |stored| {
+                let before = stored.options.len();
+                remove_secret_options(&mut stored.options);
+                let had_pin = !stored.unlock_pin.is_empty();
                 stored.unlock_pin.clear();
-                Config::store_(&stored, "2");
-                removed = true;
-            }
-        }
-        removed
+                stored.options.len() != before || had_pin
+            })
+        };
+        config_removed || settings_removed
     }
 
     /// Takes a key pair handed over by a process that does not hold the
@@ -1732,7 +1856,7 @@ impl Config {
     pub fn set_from_user_server(mut cfg: Config) -> bool {
         let adopt = Self::holds_secrets() && Self::get_existing_key_pair().is_none();
         if !adopt {
-            cfg.key_pair = CONFIG.read().unwrap().key_pair.clone();
+            cfg.key_pair = Self::get_existing_key_pair().unwrap_or_default();
         }
         Self::set(cfg)
     }
@@ -1744,7 +1868,7 @@ impl Config {
         if let Some(p) = lock.as_ref() {
             return Some(p.clone());
         }
-        if !Self::holds_secrets() {
+        if !Self::holds_secrets() || Self::secrets_in_memory() {
             return None;
         }
 
@@ -4954,6 +5078,84 @@ pub(crate) mod tests {
             raw2.get(keys::OPTION_2FA),
             "the 2FA secret in the file changed"
         );
+    }
+
+    #[test]
+    fn test_a_session_host_keeps_the_service_identity_in_memory_only() {
+        let _guard = config_state_test_lock();
+        let _file = ConfigFileRestoreGuard::new(Config::file());
+        let _file2 = ConfigFileRestoreGuard::new(Config2::file());
+        let _key = KeyPairCacheGuard::new();
+        let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2 = Config2StateGuard::new(Config2::default());
+        struct ClearMemoryMode;
+        impl Drop for ClearMemoryMode {
+            fn drop(&mut self) {
+                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _mode = ClearMemoryMode;
+        let key = test_key_pair();
+        let password = test_permanent_password("legacy-password");
+        write_profile_with_secrets(&key, &password, "legacy-2fa");
+        let (config, config2) = (Config::load(), Config2::load());
+
+        Config::hold_service_secrets_in_memory();
+        assert_eq!(Config::get_key_pair(), KeyPair::default());
+        assert!(Config::get_existing_key_pair().is_none());
+        assert!(Config::secrets_in_files().is_some());
+        assert!(!Config::set_service_config(
+            Config::default(),
+            Config2::default()
+        ));
+
+        assert!(Config::set_service_config(config, config2));
+        assert!(Config::remove_secrets_from_files());
+        assert_eq!(Config::get_key_pair(), key);
+        assert!(Config::has_permanent_password());
+        assert_eq!(Config::get_option(keys::OPTION_2FA), "legacy-2fa");
+        Config::set_key_confirmed(true);
+        assert!(Config::set_permanent_password("updated-password"));
+        Config::set_option(keys::OPTION_2FA.to_owned(), "updated-2fa".to_owned());
+        assert!(Config::secrets_in_files().is_none());
+
+        // Losing root before another startup cannot cause fresh identity
+        // generation or bring back the old key from the user profile.
+        Config::hold_service_secrets_in_memory();
+        assert_eq!(Config::get_key_pair(), KeyPair::default());
+        assert!(Config::get_existing_key_pair().is_none());
+        assert!(Config::secrets_in_files().is_none());
+    }
+
+    #[test]
+    fn test_scrubbing_a_renamed_profile_keeps_its_settings_and_order() {
+        let _guard = config_state_test_lock();
+        let config_path = Config::file().with_file_name("previous-test-profile.toml");
+        let settings_path = Config::file().with_file_name("previous-test-profile2.toml");
+        let _file = ConfigFileRestoreGuard::new(config_path.clone());
+        let _file2 = ConfigFileRestoreGuard::new(settings_path.clone());
+        let config = Config {
+            id: "123456789".to_owned(),
+            password: "old password".to_owned(),
+            key_pair: test_key_pair(),
+            ..Default::default()
+        };
+        let mut settings = Config2::default();
+        settings.options.insert(keys::OPTION_2FA.to_owned(), "old secret".to_owned());
+        settings.options.insert("custom-rendezvous-server".to_owned(), "example.org".to_owned());
+        store_path(config_path.clone(), config).unwrap();
+        store_path(settings_path.clone(), settings).unwrap();
+        let timestamp = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        filetime::set_file_mtime(&config_path, timestamp).unwrap();
+
+        assert!(Config::strip_profile_secrets(config_path.clone(), settings_path.clone()));
+        let config = load_path::<Config>(config_path.clone());
+        let settings = load_path::<Config2>(settings_path);
+        assert!(config.key_pair.0.is_empty() && config.password.is_empty());
+        assert_eq!(config.id, "123456789");
+        assert!(!settings.options.contains_key(keys::OPTION_2FA));
+        assert_eq!(settings.options["custom-rendezvous-server"], "example.org");
+        assert_eq!(filetime::FileTime::from_last_modification_time(&fs::metadata(config_path).unwrap()), timestamp);
     }
 
     #[test]
