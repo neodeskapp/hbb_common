@@ -69,8 +69,9 @@ pub use whoami;
 pub mod tls;
 pub mod verifier;
 pub use async_recursion;
+// uzers is the maintained fork of users; the app reaches it as hbb_common::users.
 #[cfg(target_os = "linux")]
-pub use users;
+pub use uzers as users;
 pub use libloading;
 #[cfg(target_os = "linux")]
 pub use x11;
@@ -687,5 +688,21 @@ mod test {
             get_version_number(&release_version("1.5.0", Some("1.5.0-rc.4"))),
             get_version_number("1.5.0")
         );
+    }
+
+    // The machine ID keys the stored passwords and names the device, so a
+    // new machine-uid must read the same files in the same order.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_machine_uid_reads_the_dbus_machine_id_then_etc() {
+        let read = |path: &str| {
+            std::fs::read_to_string(path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+        };
+        let expected = read("/var/lib/dbus/machine-id")
+            .or_else(|| read("/etc/machine-id"))
+            .expect("this test needs a machine ID file");
+        assert_eq!(machine_uid::get().unwrap(), expected);
     }
 }
