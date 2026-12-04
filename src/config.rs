@@ -123,6 +123,10 @@ pub struct ProfileSecrets {
     pub permanent_password: Option<(String, String)>,
     /// Secret options by name, see [`SECRET_OPTIONS`].
     pub options: HashMap<String, String>,
+    /// The unlock PIN of the settings (neodeskapp/neodesk#680). Not sent by
+    /// versions before it.
+    #[serde(default)]
+    pub unlock_pin: Option<String>,
 }
 
 impl std::fmt::Debug for ProfileSecrets {
@@ -132,13 +136,17 @@ impl std::fmt::Debug for ProfileSecrets {
             .field("key_pair", &self.key_pair.is_some())
             .field("permanent_password", &self.permanent_password.is_some())
             .field("options", &self.options.keys().collect::<Vec<_>>())
+            .field("unlock_pin", &self.unlock_pin.is_some())
             .finish()
     }
 }
 
 impl ProfileSecrets {
     fn is_empty(&self) -> bool {
-        self.key_pair.is_none() && self.permanent_password.is_none() && self.options.is_empty()
+        self.key_pair.is_none()
+            && self.permanent_password.is_none()
+            && self.options.is_empty()
+            && self.unlock_pin.is_none()
     }
 }
 
@@ -665,14 +673,11 @@ impl Config2 {
         config.unlock_pin = unlock_pin;
         store |= store2;
         if !Config::holds_secrets() || Config::secrets_in_memory() {
-            // A copy an older version stored stays in the file until migration
+            // A copy an older version stored stays in the file until the
+            // holder took it, the unlock PIN too: the holder checks it
+            // (neodeskapp/neodesk#439, #680)
             remove_secret_options(&mut config.options);
-            // The unlock PIN leaves the file too: the holder checks it
-            // (neodeskapp/neodesk#439)
-            if !config.unlock_pin.is_empty() {
-                config.unlock_pin.clear();
-                store = true;
-            }
+            config.unlock_pin.clear();
         }
         if store {
             config.store();
@@ -697,13 +702,13 @@ impl Config2 {
                 keep_encrypted_storage_if_plaintext_unchanged(&socks.password, stored_password);
             config.socks = Some(socks);
         }
-        if Config::secrets_in_memory() {
+        let holder = Config::holds_secrets() && !Config::secrets_in_memory();
+        if !holder {
+            // A process that does not hold the secrets stores no unlock PIN;
+            // a copy an older version stored stays as it is
+            // (neodeskapp/neodesk#680)
             config.unlock_pin = stored.unlock_pin.clone();
-        } else if !Config::holds_secrets() {
-            // A process that does not hold the secrets stores no unlock PIN
-            config.unlock_pin.clear();
-        }
-        if !Config::secrets_in_memory() {
+        } else {
             config.unlock_pin = keep_encrypted_storage_if_plaintext_unchanged(
                 &config.unlock_pin,
                 &stored.unlock_pin,
@@ -1570,15 +1575,10 @@ impl Config {
             drop(config);
             let mut config2 = CONFIG2.write().unwrap();
             remove_secret_options(&mut config2.options);
+            // The holder keeps the unlock PIN and checks it
+            // (neodeskapp/neodesk#439); a copy an older version stored here
+            // stays in the file until the holder took it (#680)
             config2.unlock_pin.clear();
-            // The holder keeps the unlock PIN and checks it; a copy an
-            // older version stored here leaves the file at once
-            // (neodeskapp/neodesk#439)
-            let mut stored = Config::load_::<Config2>("2");
-            if !stored.unlock_pin.is_empty() {
-                stored.unlock_pin.clear();
-                Config::store_(&stored, "2");
-            }
         }
     }
 
@@ -1662,6 +1662,10 @@ impl Config {
             if let Some(value) = config2.options.get(*key).filter(|value| !value.is_empty()) {
                 secrets.options.insert((*key).to_owned(), value.clone());
             }
+        }
+        let (unlock_pin, _, _) = decrypt_str_or_original(&config2.unlock_pin, PASSWORD_ENC_VERSION);
+        if !unlock_pin.is_empty() {
+            secrets.unlock_pin = Some(unlock_pin);
         }
         (!secrets.is_empty()).then_some(secrets)
     }
@@ -1793,6 +1797,26 @@ impl Config {
             return false;
         }
         Self::set_option(key.to_owned(), value.to_owned());
+        true
+    }
+
+    /// Takes an unlock PIN handed over like [`Config::adopt_key_pair_if_none`]:
+    /// only when this process holds the secrets, the PIN is not turned off
+    /// and this process has none (neodeskapp/neodesk#680).
+    pub fn adopt_unlock_pin_if_none(pin: &str) -> bool {
+        if !Self::holds_secrets()
+            || Self::secrets_in_memory()
+            || pin.is_empty()
+            || Self::is_disable_unlock_pin()
+        {
+            return false;
+        }
+        let mut config = CONFIG2.write().unwrap();
+        if !config.unlock_pin.is_empty() {
+            return false;
+        }
+        config.unlock_pin = pin.to_owned();
+        config.store();
         true
     }
 
@@ -5303,21 +5327,21 @@ pub(crate) mod tests {
             "a config2 from another process removed the unlock PIN"
         );
 
-        // A copy an older version left in the person's profile leaves it
+        // A copy an older version left in the person's profile is not
+        // kept in memory; it stays in the file until the holder took it
+        // (neodeskapp/neodesk#680)
         let mut stored = Config2::default();
         stored.unlock_pin = "4321".to_owned();
         Config::store_(&stored, "2");
         Config::set_holds_secrets(false);
         assert_eq!(Config::get_unlock_pin(), "", "the PIN stayed in memory");
-        assert_eq!(
-            Config::load_::<Config2>("2").unlock_pin,
-            "",
-            "the PIN stayed in the file"
-        );
-        Config::store_(&stored, "2");
         *CONFIG2.write().unwrap() = Config2::load();
         assert_eq!(Config::get_unlock_pin(), "", "loading kept the PIN");
-        assert_eq!(Config::load_::<Config2>("2").unlock_pin, "");
+        assert_eq!(
+            Config::secrets_in_files().and_then(|s| s.unlock_pin).as_deref(),
+            Some("4321"),
+            "the PIN left the file before the holder took it"
+        );
 
         // And it takes none
         Config::set_unlock_pin("5678");
@@ -5325,7 +5349,78 @@ pub(crate) mod tests {
         synced.unlock_pin = "5678".to_owned();
         Config2::set(synced);
         assert_eq!(Config::get_unlock_pin(), "");
+        assert_eq!(
+            Config::secrets_in_files().and_then(|s| s.unlock_pin).as_deref(),
+            Some("4321"),
+            "storing changed the PIN in the file"
+        );
+        assert!(Config::remove_secrets_from_files());
         assert_eq!(Config::load_::<Config2>("2").unlock_pin, "");
+    }
+
+    // A Mac that comes from 1.5.0 has the unlock PIN only in the person's
+    // settings file: 1.5.0's root service never ran. The person's session
+    // host hands it to the root service with the key, which takes it when
+    // it has none, and only then does it leave the file
+    // (neodeskapp/neodesk#680)
+    #[test]
+    fn test_an_unlock_pin_in_the_profile_reaches_a_holder_without_one() {
+        let _guard = config_state_test_lock();
+        let _file = ConfigFileRestoreGuard::new(Config::file());
+        let _file2 = ConfigFileRestoreGuard::new(Config2::file());
+        let _key = KeyPairCacheGuard::new();
+        let _holder_guard = SecretsHolderGuard;
+        let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2 = Config2StateGuard::new(Config2::default());
+        struct ClearMemoryMode;
+        impl Drop for ClearMemoryMode {
+            fn drop(&mut self) {
+                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _mode = ClearMemoryMode;
+        let key = test_key_pair();
+        let password = test_permanent_password("legacy-password");
+        write_profile_with_secrets(&key, &password, "legacy-2fa");
+        // Stored as 1.5.0 stored it: encrypted
+        *CONFIG2.write().unwrap() = Config2::load();
+        Config::set_unlock_pin("2468");
+        assert_ne!(Config::load_::<Config2>("2").unlock_pin, "2468");
+
+        // The session host of the person's: the PIN is in neither its
+        // memory nor gone from the file
+        *CONFIG2.write().unwrap() = Config2::default();
+        Config::hold_service_secrets_in_memory();
+        *CONFIG2.write().unwrap() = Config2::load();
+        assert_eq!(Config::get_unlock_pin(), "", "the session host holds the PIN");
+        let found = Config::secrets_in_files().expect("the files hold secrets");
+        assert_eq!(
+            found.unlock_pin.as_deref(),
+            Some("2468"),
+            "the PIN of the profile is not handed over"
+        );
+        assert!(!format!("{found:?}").contains("2468"), "the PIN shows in a log line");
+
+        // The root service without a PIN takes it, one with a PIN keeps its own
+        MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
+        Config::set_holds_secrets(false);
+        assert!(!Config::adopt_unlock_pin_if_none("2468"), "a process that does not hold the secrets took it");
+        Config::set_holds_secrets(true);
+        let profile = Config::load_::<Config2>("2");
+        Config::store_(&Config2::default(), "2");
+        *CONFIG2.write().unwrap() = Config2::default();
+        assert!(!Config::adopt_unlock_pin_if_none(""));
+        assert!(Config::adopt_unlock_pin_if_none("2468"));
+        assert_eq!(Config::get_unlock_pin(), "2468");
+        assert!(!Config::adopt_unlock_pin_if_none("0000"));
+        assert_eq!(Config::get_unlock_pin(), "2468", "a handed-over PIN replaced the holder's own");
+
+        // Once the holder took it, the profile's copy leaves the file
+        Config::store_(&profile, "2");
+        Config::hold_service_secrets_in_memory();
+        assert!(Config::remove_secrets_from_files());
+        assert_eq!(Config::load_::<Config2>("2").unlock_pin, "");
+        assert!(Config::secrets_in_files().map_or(true, |s| s.unlock_pin.is_none()));
     }
 
     // What the root service on Linux and macOS keeps of a config the
