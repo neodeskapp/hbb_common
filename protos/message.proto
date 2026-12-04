@@ -38,6 +38,10 @@ message VideoFrame {
 message IdPk {
   string id = 1;
   bytes pk = 2;
+  // 3 is RustDesk's dtls_fingerprint, for WebRTC peers.
+  // Newest key exchange version the signer speaks; absent, i.e. 0, is the original scheme.
+  // Inside the signed identity so a rendezvous or relay cannot lower it.
+  uint32 kx_version = 4;
 }
 
 message DisplayInfo {
@@ -711,6 +715,9 @@ message TestDelay {
 message PublicKey {
   bytes asymmetric_value = 1;
   bytes symmetric_value = 2;
+  // The key exchange version the controller picked, the highest both sides speak; absent,
+  // i.e. 0, is the original scheme.
+  uint32 kx_version = 3;
 }
 
 message SignedId { bytes id = 1; }
