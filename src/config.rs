@@ -835,8 +835,7 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
         }
         confy::store_path_perms(&path, cfg, fs::Permissions::from_mode(0o600))?;
         if let Some((uid, gid)) = owner {
-            // The file itself, never what a link put in its place points to
-            std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
+            give_created(&path, false, uid, gid)?;
         }
         Ok(())
     }
@@ -884,10 +883,40 @@ fn existing_owner(path: &Path) -> Option<(u32, u32)> {
 /// there (neodeskapp/neodesk#846).
 #[cfg(not(windows))]
 pub fn create_folders_for(dir: &Path, owner: Option<(u32, u32)>) -> std::io::Result<()> {
-    create_folders_with(dir, owner, |folder, uid, gid| {
-        // The folder itself, never what a link put in its place points to
-        std::os::unix::fs::lchown(folder, Some(uid), Some(gid))
-    })
+    create_folders_with(dir, owner, |folder, uid, gid| give_created(folder, true, uid, gid))
+}
+
+/// Gives what this process just created at `path` to (uid, gid). It opens
+/// the path itself, never what a link points to, and changes the owner of
+/// what it opened: the person owns the folder around it and can put
+/// something else under the name between the creation and this call. A
+/// folder must be a folder, and a file must be the only name of its
+/// content, so a hard link to someone else's file is refused instead of
+/// handed over.
+#[cfg(not(windows))]
+fn give_created(path: &Path, folder: bool, uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    if folder {
+        flags |= libc::O_DIRECTORY;
+    }
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = opened.metadata()?;
+    let created = if folder {
+        meta.is_dir()
+    } else {
+        meta.is_file() && meta.nlink() == 1
+    };
+    if !created {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not what was just created there", path.display()),
+        ));
+    }
+    std::os::unix::fs::fchown(&opened, Some(uid), Some(gid))
 }
 
 #[cfg(not(windows))]
@@ -6277,6 +6306,36 @@ pub(crate) mod tests {
         let other = dir.join("other/folder");
         create_folders_with(&other, None, |_, _, _| panic!("no owner to give")).unwrap();
         assert!(other.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The owner changes only on the file or folder itself: a link put in
+    /// its place and a second name of someone else's file are refused.
+    #[test]
+    #[cfg(not(windows))]
+    fn giving_refuses_links_and_files_with_a_second_name() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("nd-owner-give-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("folder")).unwrap();
+        let me = existing_owner(&dir).unwrap();
+        let file = dir.join("file.toml");
+        fs::write(&file, "a = 1").unwrap();
+        give_created(&file, false, me.0, me.1).unwrap();
+        give_created(&dir.join("folder"), true, me.0, me.1).unwrap();
+        // A folder where a file was created, and the other way round
+        assert!(give_created(&dir.join("folder"), false, me.0, me.1).is_err());
+        assert!(give_created(&file, true, me.0, me.1).is_err());
+        // A link to the file, and to the folder
+        std::os::unix::fs::symlink(&file, dir.join("file-link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("folder"), dir.join("folder-link")).unwrap();
+        assert!(give_created(&dir.join("file-link"), false, me.0, me.1).is_err());
+        assert!(give_created(&dir.join("folder-link"), true, me.0, me.1).is_err());
+        // A second name of the same content
+        fs::hard_link(&file, dir.join("second-name.toml")).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().nlink(), 2);
+        assert!(give_created(&file, false, me.0, me.1).is_err());
+        assert!(give_created(&dir.join("second-name.toml"), false, me.0, me.1).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
