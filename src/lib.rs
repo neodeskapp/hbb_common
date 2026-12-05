@@ -477,6 +477,12 @@ pub fn init_log(_is_async: bool, _name: &str) -> Option<flexi_logger::LoggerHand
             if !_name.is_empty() {
                 path.push(_name);
             }
+            // Root with a person's HOME (`sudo` on macOS) leaves the log
+            // folders to that person, whose processes log there too
+            #[cfg(not(windows))]
+            {
+                let _ = config::create_folders_for(&path, config::owner_to_keep(&path));
+            }
             use flexi_logger::*;
             if let Ok(x) = Logger::try_with_env_or_str("debug,reqwest=warn,rustls=warn,webrtc-sctp=warn,webrtc=warn") {
                 logger_holder = x
