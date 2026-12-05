@@ -830,6 +830,9 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     {
         use std::os::unix::fs::PermissionsExt;
         let owner = owner_to_keep(&path);
+        if let Some(dir) = path.parent() {
+            create_folders_for(dir, owner)?;
+        }
         confy::store_path_perms(&path, cfg, fs::Permissions::from_mode(0o600))?;
         if let Some((uid, gid)) = owner {
             // The file itself, never what a link put in its place points to
@@ -847,22 +850,70 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
 /// --option ...` keeps the person's HOME on macOS, so root stores the
 /// person's files; written anew they would be root's with mode 0600, which
 /// the person's own processes can't read: they start with empty settings
-/// and hand those to the service. The file's owner, or for a new file its
-/// folder's; None when this process is not root or the file is root's.
+/// and hand those to the service. The file's owner, or for a new file the
+/// owner of the nearest folder above it that exists; None when this
+/// process is not root or that is root's.
 #[cfg(not(windows))]
-fn owner_to_keep(path: &Path) -> Option<(u32, u32)> {
-    use std::os::unix::fs::MetadataExt;
+pub(crate) fn owner_to_keep(path: &Path) -> Option<(u32, u32)> {
     let euid = unsafe { libc::geteuid() } as u32;
-    let meta = fs::metadata(path)
-        .ok()
-        .or_else(|| fs::metadata(path.parent()?).ok());
-    kept_owner(euid, meta.map(|meta| (meta.uid(), meta.gid())))
+    kept_owner(euid, existing_owner(path))
 }
 
 /// See [`owner_to_keep`]: `owner` is (uid, gid) of the file or its folder.
 #[cfg(not(windows))]
 fn kept_owner(euid: u32, owner: Option<(u32, u32)>) -> Option<(u32, u32)> {
     owner.filter(|(uid, _)| euid == 0 && *uid != 0)
+}
+
+/// (uid, gid) of `path`, or of the nearest folder above it that exists.
+/// A link counts as what it points to, so a person gets folders only
+/// inside one that is theirs already.
+#[cfg(not(windows))]
+fn existing_owner(path: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    path.ancestors()
+        .find_map(|at| fs::metadata(at).ok())
+        .map(|meta| (meta.uid(), meta.gid()))
+}
+
+/// Creates `dir` and the folders above it that are missing. With `owner`
+/// (see [`owner_to_keep`]) each folder it creates is that person's: a
+/// root process with the person's HOME (`sudo` on macOS) that stores
+/// their settings first made the app's folder root's, and the person's
+/// own processes could neither read their settings nor write anything
+/// there (neodeskapp/neodesk#846).
+#[cfg(not(windows))]
+pub fn create_folders_for(dir: &Path, owner: Option<(u32, u32)>) -> std::io::Result<()> {
+    create_folders_with(dir, owner, |folder, uid, gid| {
+        // The folder itself, never what a link put in its place points to
+        std::os::unix::fs::lchown(folder, Some(uid), Some(gid))
+    })
+}
+
+#[cfg(not(windows))]
+fn create_folders_with(
+    dir: &Path,
+    owner: Option<(u32, u32)>,
+    chown: impl Fn(&Path, u32, u32) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let Some((uid, gid)) = owner else {
+        return fs::create_dir_all(dir);
+    };
+    let missing: Vec<&Path> = dir.ancestors().take_while(|at| !at.exists()).collect();
+    for folder in missing.into_iter().rev() {
+        match fs::create_dir(folder) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+        // Only inside a folder of that person: what it points to may have
+        // changed since `owner` was read
+        let parent_owner = folder.parent().and_then(existing_owner);
+        if parent_owner.map(|(owner_uid, _)| owner_uid) == Some(uid) {
+            chown(folder, uid, gid)?;
+        }
+    }
+    Ok(())
 }
 
 /// The ID stock RustDesk derives from a MAC address.
@@ -6184,6 +6235,74 @@ pub(crate) mod tests {
         assert_eq!(kept_owner(0, Some((0, 0))), None);
         assert_eq!(kept_owner(501, Some((501, 20))), None);
         assert_eq!(kept_owner(0, None), None);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_new_settings_file_takes_the_owner_of_the_nearest_folder_that_exists() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("nd-owner-near-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let meta = fs::metadata(&dir).unwrap();
+        // The app's folder and the one above it don't exist yet
+        let file = dir.join("Preferences/sk.neode.NeoDesk-Companion/NeoDesk Companion.toml");
+        assert_eq!(existing_owner(&file), Some((meta.uid(), meta.gid())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn root_gives_the_folders_it_creates_to_the_person() {
+        let dir = std::env::temp_dir().join(format!("nd-owner-folders-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Preferences")).unwrap();
+        let app = dir.join("Preferences/sk.neode.NeoDesk-Companion/sub");
+        let given = std::cell::RefCell::new(Vec::new());
+        let me = existing_owner(&dir).unwrap();
+        create_folders_with(&app, Some(me), |folder, uid, gid| {
+            given.borrow_mut().push((folder.to_path_buf(), uid, gid));
+            Ok(())
+        })
+        .unwrap();
+        assert!(app.is_dir());
+        assert_eq!(
+            given.into_inner(),
+            vec![
+                (dir.join("Preferences/sk.neode.NeoDesk-Companion"), me.0, me.1),
+                (app.clone(), me.0, me.1),
+            ]
+        );
+        // Without an owner to keep it only creates them
+        let other = dir.join("other/folder");
+        create_folders_with(&other, None, |_, _, _| panic!("no owner to give")).unwrap();
+        assert!(other.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Needs root: `sudo` the test binary with this test's name.
+    #[test]
+    #[cfg(not(windows))]
+    fn store_path_as_root_gives_a_new_folder_to_its_person() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let nobody = 65534;
+        let dir = std::env::temp_dir().join(format!("nd-owner-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        chown(&dir, Some(nobody), Some(nobody)).unwrap();
+        // The person never ran the app: its folder is not there yet
+        let folder = dir.join("sk.neode.NeoDesk-Companion");
+        let file = folder.join("NeoDesk Companion.toml");
+        store_path(file.clone(), Config::default()).unwrap();
+        for path in [&folder, &file] {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (nobody, nobody), "{path:?}");
+        }
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Needs root: `sudo` the test binary with this test's name.
