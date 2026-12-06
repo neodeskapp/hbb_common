@@ -1,0 +1,919 @@
+{
+ "schema": 1,
+ "about": "Every event the NeoDesk app writes to the device audit file: its type, the fields it may write and one sample line. Fields marked new are not in the server's catalogue yet. Written by hand except the samples, which the hbb_common test print_samples writes.",
+ "fields": [
+  {
+   "path": "integration",
+   "type": "string",
+   "values": [
+    "neodesk"
+   ],
+   "description": "Always neodesk."
+  },
+  {
+   "path": "neodesk.schema",
+   "type": "number",
+   "values": [
+    "1"
+   ],
+   "description": "Version of the field table, 1."
+  },
+  {
+   "path": "neodesk.event.id",
+   "type": "string",
+   "id": true,
+   "description": "Unique id of the line, a random UUID."
+  },
+  {
+   "path": "neodesk.event.type",
+   "type": "string",
+   "values": [
+    "client.audit.dropped",
+    "client.audit_changed",
+    "client.elevation",
+    "client.file_transfer",
+    "client.server_changed",
+    "client.service.started",
+    "client.service.stopped",
+    "client.session.ended",
+    "client.session.refused",
+    "client.session.started",
+    "client.terminal.closed",
+    "client.terminal.opened",
+    "client.unattended_changed"
+   ],
+   "description": "The device event's type."
+  },
+  {
+   "path": "neodesk.event.category",
+   "type": "string",
+   "values": [
+    "session",
+    "device"
+   ],
+   "description": "session for what happens in a session, device for changes on the device and the app's own events."
+  },
+  {
+   "path": "neodesk.event.action",
+   "type": "string",
+   "values": [
+    "client_audit_dropped",
+    "client_audit_changed",
+    "client_elevation",
+    "client_file_transfer",
+    "client_server_changed",
+    "client_service_started",
+    "client_service_stopped",
+    "client_session_ended",
+    "client_session_refused",
+    "client_session_started",
+    "client_terminal_closed",
+    "client_terminal_opened",
+    "client_unattended_changed"
+   ],
+   "description": "The type with an underscore for each dot."
+  },
+  {
+   "path": "neodesk.event.outcome",
+   "type": "string",
+   "values": [
+    "success",
+    "failure"
+   ],
+   "description": "Whether what the event describes succeeded."
+  },
+  {
+   "path": "neodesk.event.severity",
+   "type": "string",
+   "values": [
+    "info",
+    "warning"
+   ],
+   "description": "info, or warning for refusals, changes of access, server and audit settings, elevation and lost events."
+  },
+  {
+   "path": "neodesk.event.time",
+   "type": "string",
+   "time": true,
+   "description": "When it happened on the device, RFC 3339 in UTC with milliseconds."
+  },
+  {
+   "path": "neodesk.event.origin",
+   "type": "string",
+   "values": [
+    "device"
+   ],
+   "description": "Always device: the NeoDesk app on the device wrote the line."
+  },
+  {
+   "path": "neodesk.event.source",
+   "type": "string",
+   "values": [
+    "neodesk"
+   ],
+   "description": "Always neodesk."
+  },
+  {
+   "path": "neodesk.event.subject",
+   "type": "string",
+   "description": "What the event is about in a few words, fixed per type."
+  },
+  {
+   "path": "neodesk.event.reason",
+   "type": "string",
+   "values": [
+    "wrong_password",
+    "too_many_tries",
+    "second_factor_failed",
+    "ip_not_allowed",
+    "id_not_allowed",
+    "blocked_by_policy",
+    "feature_disabled",
+    "user_denied",
+    "timeout",
+    "peer_left",
+    "wrong_id",
+    "privacy_mode",
+    "window_not_open",
+    "recording_unavailable",
+    "other",
+    "local_user",
+    "server_disconnect",
+    "idle",
+    "policy",
+    "service_stopped",
+    "switch_sides",
+    "error",
+    "started",
+    "not_needed",
+    "no_permission",
+    "failed"
+   ],
+   "description": "Why a session was refused or ended, or what came of an elevation request."
+  },
+  {
+   "path": "neodesk.event.truncated",
+   "type": "string",
+   "values": [
+    "yes"
+   ],
+   "description": "yes when a text was cut to its limit of 2048 bytes."
+  },
+  {
+   "path": "neodesk.event.suppressed",
+   "type": "number",
+   "description": "Events the device couldn't write before this line (client.audit.dropped)."
+  },
+  {
+   "path": "neodesk.server.url",
+   "type": "string",
+   "description": "The NeoDesk console (API server) the device is set to."
+  },
+  {
+   "path": "neodesk.server.rendezvous",
+   "type": "string",
+   "new": true,
+   "description": "The ID server the device is set to, as host[:port]."
+  },
+  {
+   "path": "neodesk.server.relay",
+   "type": "string",
+   "new": true,
+   "description": "The relay server the device is set to, as host[:port]."
+  },
+  {
+   "path": "neodesk.device.id",
+   "type": "string",
+   "description": "The device's NeoDesk ID."
+  },
+  {
+   "path": "neodesk.device.name",
+   "type": "string",
+   "description": "The device's host name, as the device says."
+  },
+  {
+   "path": "neodesk.device.os",
+   "type": "string",
+   "values": [
+    "windows",
+    "macos",
+    "linux"
+   ],
+   "description": "windows, macos or linux."
+  },
+  {
+   "path": "neodesk.device.version",
+   "type": "string",
+   "description": "Version of the NeoDesk app that wrote the line."
+  },
+  {
+   "path": "neodesk.device.product",
+   "type": "string",
+   "values": [
+    "desktop",
+    "companion",
+    "support",
+    "headless"
+   ],
+   "new": true,
+   "description": "Which app wrote the line: desktop (NeoDesk Desktop), companion (installed for an organization, companion=Y), support (an incoming-only build without companion=Y), headless (NeoDesk Headless)."
+  },
+  {
+   "path": "neodesk.session.id",
+   "type": "string",
+   "id": true,
+   "description": "The device's own id of the connection, unique per connection."
+  },
+  {
+   "path": "neodesk.session.ref",
+   "type": "string",
+   "id": true,
+   "new": true,
+   "description": "The NeoDesk server's reference of the session (nds:...), when the server sent one; the server's session events carry the same session."
+  },
+  {
+   "path": "neodesk.session.kind",
+   "type": "string",
+   "values": [
+    "remote",
+    "file",
+    "terminal",
+    "port_forward",
+    "camera"
+   ],
+   "description": "Kind of session: remote, file, terminal, port_forward or camera."
+  },
+  {
+   "path": "neodesk.session.from_id",
+   "type": "string",
+   "description": "NeoDesk ID the caller gives for itself."
+  },
+  {
+   "path": "neodesk.session.from_name",
+   "type": "string",
+   "description": "Name the caller gives for itself."
+  },
+  {
+   "path": "neodesk.session.from_ip",
+   "type": "string",
+   "description": "Address of the caller's connection: the relay's for a relayed session."
+  },
+  {
+   "path": "neodesk.session.route",
+   "type": "string",
+   "values": [
+    "relay",
+    "p2p",
+    "direct"
+   ],
+   "new": true,
+   "description": "How the session reached the device: relay, p2p (direct after the ID server brought both sides together) or direct (to the device's own port, no server)."
+  },
+  {
+   "path": "neodesk.session.rendezvous_server",
+   "type": "string",
+   "new": true,
+   "description": "The ID server that brought the request; absent for a direct session."
+  },
+  {
+   "path": "neodesk.session.relay_server",
+   "type": "string",
+   "new": true,
+   "description": "The relay server of a relayed session."
+  },
+  {
+   "path": "neodesk.session.control",
+   "type": "string",
+   "values": [
+    "yes",
+    "no"
+   ],
+   "new": true,
+   "description": "yes when the caller may use keyboard and mouse; no is view only."
+  },
+  {
+   "path": "neodesk.session.auth",
+   "type": "string",
+   "values": [
+    "permanent_password",
+    "one_time_password",
+    "click",
+    "unattended",
+    "server_vouched",
+    "switch_sides",
+    "unknown"
+   ],
+   "new": true,
+   "description": "How the session was let in: permanent_password, one_time_password, click (a person accepted), unattended (the device's rule for a caller the server vouched for), server_vouched (NeoDesk Headless), switch_sides or unknown."
+  },
+  {
+   "path": "neodesk.session.unattended",
+   "type": "string",
+   "values": [
+    "yes",
+    "no"
+   ],
+   "description": "yes when nobody at the device took part (permanent password, unattended, server_vouched), no when a person did."
+  },
+  {
+   "path": "neodesk.session.second_factor",
+   "type": "string",
+   "values": [
+    "totp",
+    "trusted_device"
+   ],
+   "new": true,
+   "description": "The second factor the session gave."
+  },
+  {
+   "path": "neodesk.session.duration_s",
+   "type": "number",
+   "description": "Length of the session in seconds, in client.session.ended."
+  },
+  {
+   "path": "neodesk.session.terminal_id",
+   "type": "string",
+   "new": true,
+   "description": "Number of the terminal within its session, as text."
+  },
+  {
+   "path": "neodesk.actor.kind",
+   "type": "string",
+   "values": [
+    "operator"
+   ],
+   "description": "operator: the caller's NeoDesk account, when the server vouched for it."
+  },
+  {
+   "path": "neodesk.actor.name",
+   "type": "string",
+   "description": "User name of that account."
+  },
+  {
+   "path": "neodesk.file.direction",
+   "type": "string",
+   "values": [
+    "upload",
+    "download"
+   ],
+   "description": "upload (to the device) or download (from the device)."
+  },
+  {
+   "path": "neodesk.file.count",
+   "type": "number",
+   "description": "Files in the transfer."
+  },
+  {
+   "path": "neodesk.file.size",
+   "type": "number",
+   "description": "Size of all files together in bytes, when every file was listed."
+  },
+  {
+   "path": "neodesk.file.path",
+   "type": "string",
+   "description": "Folder or file of the transfer; only with the file-names switch on."
+  },
+  {
+   "path": "neodesk.file.name",
+   "type": "string",
+   "description": "Name of the largest file; only with the file-names switch on."
+  },
+  {
+   "path": "neodesk.change.setting",
+   "type": "string",
+   "values": [
+    "permanent_password",
+    "approve_mode",
+    "verification_method",
+    "rendezvous_server",
+    "relay_server",
+    "api_server",
+    "audit_file",
+    "audit_file_names"
+   ],
+   "new": true,
+   "description": "The setting that changed."
+  },
+  {
+   "path": "neodesk.change.action",
+   "type": "string",
+   "values": [
+    "set",
+    "changed",
+    "removed"
+   ],
+   "new": true,
+   "description": "set, changed or removed."
+  },
+  {
+   "path": "neodesk.change.old",
+   "type": "string",
+   "new": true,
+   "description": "The value before; never written for the permanent password."
+  },
+  {
+   "path": "neodesk.change.new",
+   "type": "string",
+   "new": true,
+   "description": "The value after; never written for the permanent password."
+  }
+ ],
+ "events": [
+  {
+   "type": "client.session.started",
+   "category": "session",
+   "severity": "info",
+   "outcome": "success",
+   "description": "An incoming session was let in.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.session.id",
+    "neodesk.session.ref",
+    "neodesk.session.kind",
+    "neodesk.session.from_id",
+    "neodesk.session.from_name",
+    "neodesk.session.from_ip",
+    "neodesk.session.route",
+    "neodesk.session.rendezvous_server",
+    "neodesk.session.relay_server",
+    "neodesk.session.control",
+    "neodesk.session.auth",
+    "neodesk.session.unattended",
+    "neodesk.session.second_factor",
+    "neodesk.actor.kind",
+    "neodesk.actor.name",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.started\",\"category\":\"session\",\"action\":\"client_session_started\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session started\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"control\":\"yes\",\"auth\":\"unattended\",\"unattended\":\"yes\",\"second_factor\":\"totp\"},\"actor\":{\"kind\":\"operator\",\"name\":\"ana\"}}}"
+  },
+  {
+   "type": "client.session.ended",
+   "category": "session",
+   "severity": "info",
+   "outcome": "success",
+   "description": "An incoming session ended.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.event.reason",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.session.id",
+    "neodesk.session.ref",
+    "neodesk.session.kind",
+    "neodesk.session.from_id",
+    "neodesk.session.from_name",
+    "neodesk.session.from_ip",
+    "neodesk.session.route",
+    "neodesk.session.rendezvous_server",
+    "neodesk.session.relay_server",
+    "neodesk.session.duration_s",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.ended\",\"category\":\"session\",\"action\":\"client_session_ended\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session ended\",\"reason\":\"peer_left\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"duration_s\":754}}}"
+  },
+  {
+   "type": "client.session.refused",
+   "category": "session",
+   "severity": "warning",
+   "outcome": "failure",
+   "description": "An incoming login was refused.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.event.reason",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.session.id",
+    "neodesk.session.ref",
+    "neodesk.session.kind",
+    "neodesk.session.from_id",
+    "neodesk.session.from_name",
+    "neodesk.session.from_ip",
+    "neodesk.session.route",
+    "neodesk.session.rendezvous_server",
+    "neodesk.session.relay_server",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.refused\",\"category\":\"session\",\"action\":\"client_session_refused\",\"outcome\":\"failure\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session refused\",\"reason\":\"wrong_password\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"file\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\"}}}"
+  },
+  {
+   "type": "client.file_transfer",
+   "category": "session",
+   "severity": "info",
+   "outcome": "success",
+   "description": "A file transfer job of a session.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.session.id",
+    "neodesk.session.ref",
+    "neodesk.session.kind",
+    "neodesk.session.from_id",
+    "neodesk.session.from_name",
+    "neodesk.session.from_ip",
+    "neodesk.session.route",
+    "neodesk.session.rendezvous_server",
+    "neodesk.session.relay_server",
+    "neodesk.file.direction",
+    "neodesk.file.count",
+    "neodesk.file.size",
+    "neodesk.file.path",
+    "neodesk.file.name",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.file_transfer\",\"category\":\"session\",\"action\":\"client_file_transfer\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Files transferred in a session\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"file\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\"},\"file\":{\"direction\":\"upload\",\"count\":3,\"size\":1048576,\"path\":\"C:\\\\Users\\\\ana\\\\Documents\",\"name\":\"report.pdf\"}}}"
+  },
+  {
+   "type": "client.terminal.opened",
+   "category": "session",
+   "severity": "info",
+   "outcome": "success or failure",
+   "description": "A terminal was opened in a terminal session.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.session.id",
+    "neodesk.session.ref",
+    "neodesk.session.kind",
+    "neodesk.session.from_id",
+    "neodesk.session.from_name",
+    "neodesk.session.from_ip",
+    "neodesk.session.route",
+    "neodesk.session.rendezvous_server",
+    "neodesk.session.relay_server",
+    "neodesk.session.terminal_id",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.terminal.opened\",\"category\":\"session\",\"action\":\"client_terminal_opened\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Terminal opened in a session\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"terminal\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"terminal_id\":\"0\"}}}"
+  },
+  {
+   "type": "client.terminal.closed",
+   "category": "session",
+   "severity": "info",
+   "outcome": "success",
+   "description": "A terminal was closed in a terminal session.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.session.id",
+    "neodesk.session.ref",
+    "neodesk.session.kind",
+    "neodesk.session.from_id",
+    "neodesk.session.from_name",
+    "neodesk.session.from_ip",
+    "neodesk.session.route",
+    "neodesk.session.rendezvous_server",
+    "neodesk.session.relay_server",
+    "neodesk.session.terminal_id",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.terminal.closed\",\"category\":\"session\",\"action\":\"client_terminal_closed\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Terminal closed in a session\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"terminal\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"terminal_id\":\"0\"}}}"
+  },
+  {
+   "type": "client.elevation",
+   "category": "session",
+   "severity": "warning",
+   "outcome": "success or failure",
+   "description": "The caller asked to run the app with administrator rights.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.event.reason",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.session.id",
+    "neodesk.session.ref",
+    "neodesk.session.kind",
+    "neodesk.session.from_id",
+    "neodesk.session.from_name",
+    "neodesk.session.from_ip",
+    "neodesk.session.route",
+    "neodesk.session.rendezvous_server",
+    "neodesk.session.relay_server",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.elevation\",\"category\":\"session\",\"action\":\"client_elevation\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Caller asked for administrator rights\",\"reason\":\"started\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\"}}}"
+  },
+  {
+   "type": "client.unattended_changed",
+   "category": "device",
+   "severity": "warning",
+   "outcome": "success",
+   "description": "The permanent password was set, changed or removed, or how the device accepts callers changed.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.change.setting",
+    "neodesk.change.action",
+    "neodesk.change.old",
+    "neodesk.change.new",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.unattended_changed\",\"category\":\"device\",\"action\":\"client_unattended_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Unattended access changed on the device\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"permanent_password\",\"action\":\"set\"}}}"
+  },
+  {
+   "type": "client.server_changed",
+   "category": "device",
+   "severity": "warning",
+   "outcome": "success",
+   "description": "The ID, relay or API server the device is set to changed.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.change.setting",
+    "neodesk.change.action",
+    "neodesk.change.old",
+    "neodesk.change.new",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.server_changed\",\"category\":\"device\",\"action\":\"client_server_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Server setting changed on the device\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"rendezvous_server\",\"action\":\"changed\",\"old\":\"desk.example.com\",\"new\":\"other.example.net\"}}}"
+  },
+  {
+   "type": "client.audit_changed",
+   "category": "device",
+   "severity": "warning",
+   "outcome": "success",
+   "description": "An audit switch changed; switching the audit file off is its last line.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.change.setting",
+    "neodesk.change.action",
+    "neodesk.change.old",
+    "neodesk.change.new",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.audit_changed\",\"category\":\"device\",\"action\":\"client_audit_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Device audit switch changed\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"audit_file\",\"action\":\"changed\",\"old\":\"on\",\"new\":\"off\"}}}"
+  },
+  {
+   "type": "client.service.started",
+   "category": "device",
+   "severity": "info",
+   "outcome": "success",
+   "description": "The NeoDesk service started.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.service.started\",\"category\":\"device\",\"action\":\"client_service_started\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"NeoDesk service started\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
+  },
+  {
+   "type": "client.service.stopped",
+   "category": "device",
+   "severity": "info",
+   "outcome": "success",
+   "description": "The NeoDesk service stopped.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.service.stopped\",\"category\":\"device\",\"action\":\"client_service_stopped\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"NeoDesk service stopped\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
+  },
+  {
+   "type": "client.audit.dropped",
+   "category": "device",
+   "severity": "warning",
+   "outcome": "failure",
+   "description": "Events the device couldn't write (full queue, full or failing disk), written once writing works again.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.event.suppressed",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.event.truncated"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.audit.dropped\",\"category\":\"device\",\"action\":\"client_audit_dropped\",\"outcome\":\"failure\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Device audit events were lost\",\"suppressed\":12},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
+  }
+ ]
+}
