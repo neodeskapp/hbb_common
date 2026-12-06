@@ -223,7 +223,8 @@ fn description() -> Description {
             fields
                 .insert(path.clone(), FieldDesc { kind, values, time, ids })
                 .is_none(),
-            "{path} twice"
+            "{} twice",
+            path
         );
     }
     let mut events = BTreeMap::new();
