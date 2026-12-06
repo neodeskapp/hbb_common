@@ -2095,6 +2095,14 @@ impl Config {
         .unwrap_or_default()
     }
 
+    /// The option as the config file on disk has it now, for a process
+    /// whose copy in memory nobody updates (the Windows service, which its
+    /// server process doesn't sync).
+    pub fn get_option_from_disk(k: &str) -> String {
+        let stored = Config::load_::<Config2>("2");
+        get_or(&OVERWRITE_SETTINGS, &stored.options, &DEFAULT_SETTINGS, k).unwrap_or_default()
+    }
+
     pub fn get_bool_option(k: &str) -> bool {
         option2bool(k, &Self::get_option(k))
     }
