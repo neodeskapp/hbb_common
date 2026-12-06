@@ -257,7 +257,8 @@ pub struct Session {
 pub struct Start {
     pub session: Session,
     /// Whether the caller may use keyboard and mouse; false is view only.
-    pub control: bool,
+    /// None for kinds without a screen (files, terminal, port forward).
+    pub control: Option<bool>,
     pub let_in: LetIn,
     pub second_factor: Option<SecondFactor>,
     /// The NeoDesk account of the caller when the server vouched for it.
@@ -612,7 +613,9 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> String {
     match &record.event {
         SessionStarted(start) => {
             session(&mut b, &start.session);
-            b.yes_no(SESSION, "control", start.control);
+            if let Some(control) = start.control {
+                b.yes_no(SESSION, "control", control);
+            }
             b.text(SESSION, "auth", &snake(&start.let_in));
             if let Some(unattended) = start.let_in.unattended() {
                 b.yes_no(SESSION, "unattended", unattended);

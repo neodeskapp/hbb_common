@@ -289,7 +289,7 @@
     "no"
    ],
    "new": true,
-   "description": "yes when the caller may use keyboard and mouse; no is view only."
+   "description": "yes when the caller may use keyboard and mouse; no is view only. Only for remote and camera sessions."
   },
   {
    "path": "neodesk.session.auth",

@@ -48,7 +48,7 @@ pub(crate) fn samples() -> Vec<DeviceEvent> {
     let mut out = vec![
         SessionStarted(Start {
             session: s(),
-            control: true,
+            control: Some(true),
             let_in: LetIn::Unattended,
             second_factor: Some(SecondFactor::Totp),
             operator: "ana".to_owned(),
@@ -109,7 +109,7 @@ pub(crate) fn samples() -> Vec<DeviceEvent> {
                 reference: String::new(),
                 ..s()
             },
-            control: false,
+            control: None,
             let_in: LetIn::Unknown,
             second_factor: None,
             operator: String::new(),
