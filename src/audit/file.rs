@@ -438,7 +438,7 @@ mod windows {
 #[cfg(test)]
 pub(crate) fn tests_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "nd-audit-test-{name}-{}-{}",
+        "neodesk-audit-test-{name}-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
