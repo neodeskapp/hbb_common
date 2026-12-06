@@ -119,6 +119,16 @@
    "description": "What the event is about in a few words, fixed per type."
   },
   {
+   "path": "neodesk.event.observed_by",
+   "type": "string",
+   "values": [
+    "service",
+    "session_host"
+   ],
+   "new": true,
+   "description": "Who saw the event: service, the privileged NeoDesk service (root or LocalSystem) itself; session_host, the app process in the signed-in person's session on Linux and macOS, whose record the service took over its local channel and can't check."
+  },
+  {
    "path": "neodesk.event.reason",
    "type": "string",
    "values": [
@@ -147,9 +157,12 @@
     "started",
     "not_needed",
     "no_permission",
-    "failed"
+    "failed",
+    "session_host_stopped",
+    "done",
+    "cancelled"
    ],
-   "description": "Why a session was refused or ended, or what came of an elevation request."
+   "description": "Why a session was refused or ended, how a file transfer job ended (done, failed, cancelled), or what came of an elevation request."
   },
   {
    "path": "neodesk.event.truncated",
@@ -160,26 +173,27 @@
    "description": "yes when a text was cut to its limit of 2048 bytes."
   },
   {
-   "path": "neodesk.event.suppressed",
+   "path": "neodesk.event.lost",
    "type": "number",
-   "description": "Events the device couldn't write before this line (client.audit.dropped)."
+   "new": true,
+   "description": "Events the device couldn't write before this line (client.audit.dropped): a full queue, a full or failing disk, a held lock, a line that couldn't be encoded."
   },
   {
    "path": "neodesk.server.url",
    "type": "string",
-   "description": "The NeoDesk console (API server) the device is set to."
+   "description": "The NeoDesk console (API server) the device is set to, as scheme://host[:port]; left out when the setting isn't such an address."
   },
   {
    "path": "neodesk.server.rendezvous",
    "type": "string",
    "new": true,
-   "description": "The ID server the device is set to, as host[:port]."
+   "description": "The ID server the device is set to, as host[:port]; left out when the setting isn't such an address."
   },
   {
    "path": "neodesk.server.relay",
    "type": "string",
    "new": true,
-   "description": "The relay server the device is set to, as host[:port]."
+   "description": "The relay server the device is set to, as host[:port]; left out when the setting isn't such an address."
   },
   {
    "path": "neodesk.device.id",
@@ -246,17 +260,17 @@
   {
    "path": "neodesk.session.from_id",
    "type": "string",
-   "description": "NeoDesk ID the caller gives for itself."
+   "description": "The NeoDesk ID the caller claims for itself; nobody checked it."
   },
   {
    "path": "neodesk.session.from_name",
    "type": "string",
-   "description": "Name the caller gives for itself."
+   "description": "The name the caller claims for itself; nobody checked it."
   },
   {
    "path": "neodesk.session.from_ip",
    "type": "string",
-   "description": "Address of the caller's connection: the relay's for a relayed session."
+   "description": "Address of the caller's connection as the device saw it: the relay's for a relayed session."
   },
   {
    "path": "neodesk.session.route",
@@ -273,13 +287,13 @@
    "path": "neodesk.session.rendezvous_server",
    "type": "string",
    "new": true,
-   "description": "The ID server that brought the request; absent for a direct session."
+   "description": "The ID server that brought the request, as host[:port]; absent for a direct session."
   },
   {
    "path": "neodesk.session.relay_server",
    "type": "string",
    "new": true,
-   "description": "The relay server of a relayed session."
+   "description": "The relay server of a relayed session, as host[:port]."
   },
   {
    "path": "neodesk.session.control",
@@ -361,12 +375,12 @@
   {
    "path": "neodesk.file.count",
    "type": "number",
-   "description": "Files in the transfer."
+   "description": "Files that moved in the job."
   },
   {
    "path": "neodesk.file.size",
    "type": "number",
-   "description": "Size of all files together in bytes, when every file was listed."
+   "description": "Bytes that moved in the job, when known."
   },
   {
    "path": "neodesk.file.path",
@@ -409,13 +423,13 @@
    "path": "neodesk.change.old",
    "type": "string",
    "new": true,
-   "description": "The value before; never written for the permanent password."
+   "description": "The value before, parsed: host[:port] or scheme://host[:port] for a server, the mode's name for an access setting, on or off for a switch. Never written for the permanent password, and left out when the setting doesn't parse."
   },
   {
    "path": "neodesk.change.new",
    "type": "string",
    "new": true,
-   "description": "The value after; never written for the permanent password."
+   "description": "The value after, as for neodesk.change.old."
   }
  ],
  "events": [
@@ -424,7 +438,7 @@
    "category": "session",
    "severity": "info",
    "outcome": "success",
-   "description": "An incoming session was let in.",
+   "description": "An incoming session was let in: written when the client let the peer in.",
    "fields": [
     "integration",
     "neodesk.schema",
@@ -438,6 +452,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -460,17 +476,16 @@
     "neodesk.session.unattended",
     "neodesk.session.second_factor",
     "neodesk.actor.kind",
-    "neodesk.actor.name",
-    "neodesk.event.truncated"
+    "neodesk.actor.name"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.started\",\"category\":\"session\",\"action\":\"client_session_started\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session started\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"control\":\"yes\",\"auth\":\"unattended\",\"unattended\":\"yes\",\"second_factor\":\"totp\"},\"actor\":{\"kind\":\"operator\",\"name\":\"ana\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.started\",\"category\":\"session\",\"action\":\"client_session_started\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session started\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com:21116\",\"relay_server\":\"desk.example.com:21117\",\"control\":\"yes\",\"auth\":\"unattended\",\"unattended\":\"yes\",\"second_factor\":\"totp\"},\"actor\":{\"kind\":\"operator\",\"name\":\"ana\"}}}"
   },
   {
    "type": "client.session.ended",
    "category": "session",
    "severity": "info",
    "outcome": "success",
-   "description": "An incoming session ended.",
+   "description": "An incoming session ended; session_host_stopped when the service saw the session host go away first.",
    "fields": [
     "integration",
     "neodesk.schema",
@@ -484,7 +499,9 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
     "neodesk.event.reason",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -502,10 +519,9 @@
     "neodesk.session.route",
     "neodesk.session.rendezvous_server",
     "neodesk.session.relay_server",
-    "neodesk.session.duration_s",
-    "neodesk.event.truncated"
+    "neodesk.session.duration_s"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.ended\",\"category\":\"session\",\"action\":\"client_session_ended\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session ended\",\"reason\":\"peer_left\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"duration_s\":754}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.ended\",\"category\":\"session\",\"action\":\"client_session_ended\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session ended\",\"observed_by\":\"service\",\"reason\":\"peer_left\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com:21116\",\"relay_server\":\"desk.example.com:21117\",\"duration_s\":754}}}"
   },
   {
    "type": "client.session.refused",
@@ -526,7 +542,9 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
     "neodesk.event.reason",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -543,17 +561,16 @@
     "neodesk.session.from_ip",
     "neodesk.session.route",
     "neodesk.session.rendezvous_server",
-    "neodesk.session.relay_server",
-    "neodesk.event.truncated"
+    "neodesk.session.relay_server"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.refused\",\"category\":\"session\",\"action\":\"client_session_refused\",\"outcome\":\"failure\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session refused\",\"reason\":\"wrong_password\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"file\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.session.refused\",\"category\":\"session\",\"action\":\"client_session_refused\",\"outcome\":\"failure\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Incoming session refused\",\"observed_by\":\"service\",\"reason\":\"wrong_password\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"file\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com:21116\",\"relay_server\":\"desk.example.com:21117\"}}}"
   },
   {
    "type": "client.file_transfer",
    "category": "session",
    "severity": "info",
-   "outcome": "success",
-   "description": "A file transfer job of a session.",
+   "outcome": "success or failure",
+   "description": "A file transfer job of a session, written when it ended: the files and bytes that moved and how it ended.",
    "fields": [
     "integration",
     "neodesk.schema",
@@ -567,6 +584,9 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.reason",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -588,10 +608,9 @@
     "neodesk.file.count",
     "neodesk.file.size",
     "neodesk.file.path",
-    "neodesk.file.name",
-    "neodesk.event.truncated"
+    "neodesk.file.name"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.file_transfer\",\"category\":\"session\",\"action\":\"client_file_transfer\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Files transferred in a session\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"file\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\"},\"file\":{\"direction\":\"upload\",\"count\":3,\"size\":1048576,\"path\":\"C:\\\\Users\\\\ana\\\\Documents\",\"name\":\"report.pdf\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.file_transfer\",\"category\":\"session\",\"action\":\"client_file_transfer\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Files transferred in a session\",\"observed_by\":\"service\",\"reason\":\"done\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"file\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com:21116\",\"relay_server\":\"desk.example.com:21117\"},\"file\":{\"direction\":\"upload\",\"count\":3,\"size\":1048576,\"path\":\"C:\\\\Users\\\\ana\\\\Documents\",\"name\":\"report.pdf\"}}}"
   },
   {
    "type": "client.terminal.opened",
@@ -612,6 +631,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -629,17 +650,16 @@
     "neodesk.session.route",
     "neodesk.session.rendezvous_server",
     "neodesk.session.relay_server",
-    "neodesk.session.terminal_id",
-    "neodesk.event.truncated"
+    "neodesk.session.terminal_id"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.terminal.opened\",\"category\":\"session\",\"action\":\"client_terminal_opened\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Terminal opened in a session\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"terminal\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"terminal_id\":\"0\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.terminal.opened\",\"category\":\"session\",\"action\":\"client_terminal_opened\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Terminal opened in a session\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"terminal\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com:21116\",\"relay_server\":\"desk.example.com:21117\",\"terminal_id\":\"0\"}}}"
   },
   {
    "type": "client.terminal.closed",
    "category": "session",
    "severity": "info",
    "outcome": "success",
-   "description": "A terminal was closed in a terminal session.",
+   "description": "A terminal of a terminal session closed, by request or because its shell ended.",
    "fields": [
     "integration",
     "neodesk.schema",
@@ -653,6 +673,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -670,10 +692,9 @@
     "neodesk.session.route",
     "neodesk.session.rendezvous_server",
     "neodesk.session.relay_server",
-    "neodesk.session.terminal_id",
-    "neodesk.event.truncated"
+    "neodesk.session.terminal_id"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.terminal.closed\",\"category\":\"session\",\"action\":\"client_terminal_closed\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Terminal closed in a session\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"terminal\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\",\"terminal_id\":\"0\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.terminal.closed\",\"category\":\"session\",\"action\":\"client_terminal_closed\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Terminal closed in a session\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"terminal\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com:21116\",\"relay_server\":\"desk.example.com:21117\",\"terminal_id\":\"0\"}}}"
   },
   {
    "type": "client.elevation",
@@ -694,7 +715,9 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
     "neodesk.event.reason",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -711,10 +734,9 @@
     "neodesk.session.from_ip",
     "neodesk.session.route",
     "neodesk.session.rendezvous_server",
-    "neodesk.session.relay_server",
-    "neodesk.event.truncated"
+    "neodesk.session.relay_server"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.elevation\",\"category\":\"session\",\"action\":\"client_elevation\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Caller asked for administrator rights\",\"reason\":\"started\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com\",\"relay_server\":\"desk.example.com:21117\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.elevation\",\"category\":\"session\",\"action\":\"client_elevation\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Caller asked for administrator rights\",\"observed_by\":\"service\",\"reason\":\"started\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"session\":{\"id\":\"5f0c6a1e2b7d4c3a9e8f7a6b5c4d3e2f\",\"ref\":\"nds:0123456789abcdef0123456789abcdef\",\"kind\":\"remote\",\"from_id\":\"987654321\",\"from_name\":\"Ana's laptop\",\"from_ip\":\"198.51.100.7\",\"route\":\"relay\",\"rendezvous_server\":\"desk.example.com:21116\",\"relay_server\":\"desk.example.com:21117\"}}}"
   },
   {
    "type": "client.unattended_changed",
@@ -735,6 +757,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -746,10 +770,9 @@
     "neodesk.change.setting",
     "neodesk.change.action",
     "neodesk.change.old",
-    "neodesk.change.new",
-    "neodesk.event.truncated"
+    "neodesk.change.new"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.unattended_changed\",\"category\":\"device\",\"action\":\"client_unattended_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Unattended access changed on the device\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"permanent_password\",\"action\":\"set\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.unattended_changed\",\"category\":\"device\",\"action\":\"client_unattended_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Unattended access changed on the device\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"permanent_password\",\"action\":\"set\"}}}"
   },
   {
    "type": "client.server_changed",
@@ -770,6 +793,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -781,10 +806,9 @@
     "neodesk.change.setting",
     "neodesk.change.action",
     "neodesk.change.old",
-    "neodesk.change.new",
-    "neodesk.event.truncated"
+    "neodesk.change.new"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.server_changed\",\"category\":\"device\",\"action\":\"client_server_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Server setting changed on the device\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"rendezvous_server\",\"action\":\"changed\",\"old\":\"desk.example.com\",\"new\":\"other.example.net\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.server_changed\",\"category\":\"device\",\"action\":\"client_server_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Server setting changed on the device\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"rendezvous_server\",\"action\":\"changed\",\"old\":\"desk.example.com\",\"new\":\"other.example.net:21116\"}}}"
   },
   {
    "type": "client.audit_changed",
@@ -805,6 +829,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -816,10 +842,9 @@
     "neodesk.change.setting",
     "neodesk.change.action",
     "neodesk.change.old",
-    "neodesk.change.new",
-    "neodesk.event.truncated"
+    "neodesk.change.new"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.audit_changed\",\"category\":\"device\",\"action\":\"client_audit_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Device audit switch changed\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"audit_file\",\"action\":\"changed\",\"old\":\"on\",\"new\":\"off\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.audit_changed\",\"category\":\"device\",\"action\":\"client_audit_changed\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Device audit switch changed\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"audit_file\",\"action\":\"changed\",\"old\":\"on\",\"new\":\"off\"}}}"
   },
   {
    "type": "client.service.started",
@@ -840,6 +865,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -847,10 +874,9 @@
     "neodesk.device.name",
     "neodesk.device.os",
     "neodesk.device.version",
-    "neodesk.device.product",
-    "neodesk.event.truncated"
+    "neodesk.device.product"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.service.started\",\"category\":\"device\",\"action\":\"client_service_started\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"NeoDesk service started\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.service.started\",\"category\":\"device\",\"action\":\"client_service_started\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"NeoDesk service started\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
   },
   {
    "type": "client.service.stopped",
@@ -871,6 +897,8 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -878,10 +906,9 @@
     "neodesk.device.name",
     "neodesk.device.os",
     "neodesk.device.version",
-    "neodesk.device.product",
-    "neodesk.event.truncated"
+    "neodesk.device.product"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.service.stopped\",\"category\":\"device\",\"action\":\"client_service_stopped\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"NeoDesk service stopped\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.service.stopped\",\"category\":\"device\",\"action\":\"client_service_stopped\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"NeoDesk service stopped\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
   },
   {
    "type": "client.audit.dropped",
@@ -902,7 +929,9 @@
     "neodesk.event.origin",
     "neodesk.event.source",
     "neodesk.event.subject",
-    "neodesk.event.suppressed",
+    "neodesk.event.observed_by",
+    "neodesk.event.truncated",
+    "neodesk.event.lost",
     "neodesk.server.url",
     "neodesk.server.rendezvous",
     "neodesk.server.relay",
@@ -910,10 +939,9 @@
     "neodesk.device.name",
     "neodesk.device.os",
     "neodesk.device.version",
-    "neodesk.device.product",
-    "neodesk.event.truncated"
+    "neodesk.device.product"
    ],
-   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.audit.dropped\",\"category\":\"device\",\"action\":\"client_audit_dropped\",\"outcome\":\"failure\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Device audit events were lost\",\"suppressed\":12},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.audit.dropped\",\"category\":\"device\",\"action\":\"client_audit_dropped\",\"outcome\":\"failure\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Device audit events were lost\",\"observed_by\":\"service\",\"lost\":12},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
   }
  ]
 }

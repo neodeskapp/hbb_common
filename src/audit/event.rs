@@ -155,6 +155,10 @@ pub enum EndReason {
     ServiceStopped,
     /// The two sides swapped roles.
     SwitchSides,
+    /// The privileged service saw the session host that handled it go
+    /// away before the session's end came (killed, or replaced at a desktop
+    /// change): written by the service, with its own clock.
+    SessionHostStopped,
     Error,
 }
 
@@ -188,16 +192,72 @@ pub enum PasswordChange {
     Removed,
 }
 
-/// A change to how the device lets callers in.
+/// How the device accepts callers (the app's `approve-mode`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApproveMode {
+    Password,
+    Click,
+    Both,
+}
+
+impl ApproveMode {
+    /// The mode of the option's value; None for a value it never takes.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "password" => Some(Self::Password),
+            "click" => Some(Self::Click),
+            "" | "password-click" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Which passwords work (the app's `verification-method`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationMethod {
+    OneTimePassword,
+    PermanentPassword,
+    Both,
+}
+
+impl VerificationMethod {
+    /// The method of the option's value; None for a value it never takes.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "use-temporary-password" => Some(Self::OneTimePassword),
+            "use-permanent-password" => Some(Self::PermanentPassword),
+            "" | "use-both-passwords" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+/// A change to how the device lets callers in. A value the app doesn't
+/// know is None: the line says it changed, without it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessChange {
     /// The permanent password, without any value.
     Password(PasswordChange),
-    /// Accept by password, by click or both (the app's `approve-mode`).
-    ApproveMode { old: String, new: String },
-    /// Which passwords work (the app's `verification-method`).
-    VerificationMethod { old: String, new: String },
+    ApproveMode {
+        old: Option<ApproveMode>,
+        new: Option<ApproveMode>,
+    },
+    VerificationMethod {
+        old: Option<VerificationMethod>,
+        new: Option<VerificationMethod>,
+    },
+}
+
+/// How a file transfer job ended.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferResult {
+    Done,
+    Failed,
+    Cancelled,
 }
 
 /// The server settings the device follows.
@@ -265,13 +325,16 @@ pub struct Start {
     pub operator: String,
 }
 
-/// A file transfer of a session: one job, one or many files.
+/// A file transfer job of a session, written when it ended: one or many
+/// files.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FileTransfer {
     pub session: Session,
     pub direction: Direction,
+    pub result: TransferResult,
+    /// Files that moved.
     pub count: u64,
-    /// The size of all files together, when every file was listed.
+    /// Bytes that moved, when known.
     pub bytes: Option<u64>,
     /// The folder or file of the job. Written only while the file-names
     /// switch is on.
@@ -394,6 +457,10 @@ impl DeviceEvent {
 pub struct Record {
     pub time_ms: i64,
     pub event: DeviceEvent,
+    /// Set by the privileged writer when it took the record from the
+    /// session host over IPC; never taken from the wire.
+    #[serde(skip)]
+    pub forwarded: bool,
 }
 
 impl Record {
@@ -402,6 +469,7 @@ impl Record {
         Self {
             time_ms: crate::get_time(),
             event,
+            forwarded: false,
         }
     }
 }
@@ -501,10 +569,31 @@ impl Block {
     }
 }
 
+/// Why a record has no line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineError {
+    /// A number above 2^53, which Wazuh and the server can't read exactly.
+    Number(&'static str),
+    /// The line is longer than [`MAX_LINE`] even with every text cut.
+    TooLong(usize),
+}
+
+impl std::fmt::Display for LineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LineError::Number(field) => write!(f, "{} is above 2^53", field),
+            LineError::TooLong(n) => write!(f, "the line has {} bytes", n),
+        }
+    }
+}
+
+impl std::error::Error for LineError {}
+
 /// Builds the blocks of one line and remembers whether a text was cut.
 struct Builder {
     root: Block,
     truncated: bool,
+    error: Option<LineError>,
 }
 
 impl Builder {
@@ -512,6 +601,7 @@ impl Builder {
         Self {
             root: Block::default(),
             truncated: false,
+            error: None,
         }
     }
 
@@ -532,8 +622,13 @@ impl Builder {
         }
     }
 
+    /// A number field; one above 2^53 refuses the whole line.
     fn number(&mut self, path: &[&'static str], key: &'static str, value: u64) {
-        self.at(path).0.push((key, Value::Number(value.min(MAX_NUMBER))));
+        if value > MAX_NUMBER {
+            self.error.get_or_insert(LineError::Number(key));
+            return;
+        }
+        self.at(path).0.push((key, Value::Number(value)));
     }
 
     fn yes_no(&mut self, path: &[&'static str], key: &'static str, value: bool) {
@@ -543,27 +638,149 @@ impl Builder {
 
 /// The largest number a line carries: Wazuh and the server read numbers as
 /// doubles, exact up to 2^53.
-const MAX_NUMBER: u64 = 1 << 53;
+pub const MAX_NUMBER: u64 = 1 << 53;
 
-/// A value as a line carries it: trimmed, control characters as spaces
-/// (Wazuh drops a line with a raw NUL and cuts a value at an escaped one),
-/// at most [`MAX_VALUE`] bytes, cut on a character boundary with an
-/// ellipsis. The flag says whether it was cut.
+/// The bytes a character takes inside a JSON string as the line writes
+/// it: a quote and a backslash are escaped; control characters never get
+/// here.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' => 2,
+        c => c.len_utf8(),
+    }
+}
+
+/// Cuts `s` so it takes at most `max` bytes once escaped, on a character
+/// boundary: how a session host cuts what a peer sent before it clones or
+/// queues it.
+pub fn clip(s: &str, max: usize) -> &str {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += escaped_len(c);
+        if used > max {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// A value as a line carries it: credentials taken out ([`redact`]),
+/// trimmed, control characters as spaces (Wazuh drops a line with a raw
+/// NUL and cuts a value at an escaped one), at most [`MAX_VALUE`] bytes
+/// once escaped, cut on a character boundary with an ellipsis. The flag
+/// says whether it was cut.
 fn clean(value: &str) -> (String, bool) {
     let replaced: String = value
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let trimmed = replaced.trim();
-    if trimmed.len() <= MAX_VALUE {
+    let redacted = redact(replaced.trim());
+    let trimmed = redacted.trim();
+    let whole: usize = trimmed.chars().map(escaped_len).sum();
+    if whole <= MAX_VALUE {
         return (trimmed.to_owned(), false);
     }
     let ellipsis = "…";
-    let mut end = MAX_VALUE - ellipsis.len();
-    while !trimmed.is_char_boundary(end) {
-        end -= 1;
+    let kept = clip(trimmed, MAX_VALUE - ellipsis.len());
+    (format!("{}{}", kept, ellipsis), true)
+}
+
+/// Query parameters whose values are credentials.
+const SECRET_PARAMS: &[&str] = &[
+    "token", "access_token", "id_token", "refresh_token", "key", "apikey", "api_key", "secret",
+    "client_secret", "password", "passwd", "pass", "pwd", "auth", "authorization", "code", "sig",
+    "signature", "session", "sessionid", "otp", "pin",
+];
+
+/// Takes credentials out of a text: the user and password of a URL
+/// (`scheme://user:pass@host` keeps `scheme://host`) and the values of
+/// query parameters named like credentials (`?token=…` becomes
+/// `?token=redacted`). Every text field of a line goes through it.
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    // User information after a scheme
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(i) => out.push_str(&authority[i + 1..]),
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
     }
-    (format!("{}{ellipsis}", &trimmed[..end]), true)
+    out.push_str(rest);
+    // Credential-named parameters, wherever a `?`, `&` or `;` starts one
+    redact_params(&out)
+}
+
+/// The parameter part of [`redact`], over characters.
+fn redact_params(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i..].chars().next().unwrap();
+        out.push(c);
+        let next = i + c.len_utf8();
+        if matches!(c, '?' | '&' | ';') && next < text.len() {
+            let tail = &text[next..];
+            let name_end = tail
+                .find(|c: char| c == '=' || c == '&' || c == '#' || c.is_whitespace())
+                .unwrap_or(tail.len());
+            let name = &tail[..name_end];
+            if tail[name_end..].starts_with('=') && SECRET_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+                out.push_str(name);
+                out.push_str("=redacted");
+                let value = &tail[name_end + 1..];
+                let value_end = value
+                    .find(|c: char| c == '&' || c == '#' || c == ';' || c.is_whitespace())
+                    .unwrap_or(value.len());
+                i = next + name_end + 1 + value_end;
+                continue;
+            }
+        }
+        i = next;
+    }
+    out
+}
+
+/// A server as a line names it: `host[:port]`, or `scheme://host[:port]`
+/// for an address with a scheme. No user, password, path or query. None
+/// for a value that isn't such an address (it is then left out).
+pub fn endpoint(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let with_scheme = raw.contains("://");
+    let parsed = url::Url::parse(&if with_scheme { raw.to_owned() } else { format!("x://{}", raw) }).ok()?;
+    if !with_scheme && (parsed.path() != "" && parsed.path() != "/" || parsed.query().is_some()) {
+        return None;
+    }
+    if !with_scheme && (!parsed.username().is_empty() || parsed.password().is_some()) {
+        return None;
+    }
+    if with_scheme && !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let host = match parsed.host()? {
+        url::Host::Ipv6(_) => host.to_owned(),
+        _ => host.to_owned(),
+    };
+    let port = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
+    Some(if with_scheme {
+        format!("{}://{}{}", parsed.scheme(), host, port)
+    } else {
+        format!("{}{}", host, port)
+    })
 }
 
 fn snake<T: serde::Serialize>(value: &T) -> String {
@@ -582,9 +799,15 @@ const FILE: &[&str] = &["neodesk", "file"];
 const CHANGE: &[&str] = &["neodesk", "change"];
 
 /// The one JSON line of `record`, without the line break, with `event_id`
-/// as its id and the envelope from `ctx`.
-pub fn line(record: &Record, ctx: &Context, event_id: &str) -> String {
-    let (kind, category, severity, outcome, subject) = record.event.meta();
+/// as its id and the envelope from `ctx`. Refused when a number is above
+/// 2^53 or the line, once encoded, isn't shorter than [`MAX_LINE`].
+pub fn line(record: &Record, ctx: &Context, event_id: &str) -> Result<String, LineError> {
+    let (kind, category, severity, mut outcome, subject) = record.event.meta();
+    if let DeviceEvent::FileTransfer(t) = &record.event {
+        if t.result != TransferResult::Done {
+            outcome = "failure";
+        }
+    }
     let mut b = Builder::new();
     b.root.0.push(("integration", Value::Text("neodesk".to_owned())));
     b.at(&["neodesk"]).0.push(("schema", Value::Number(SCHEMA as u64)));
@@ -598,16 +821,17 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> String {
     b.text(EVENT, "origin", "device");
     b.text(EVENT, "source", "neodesk");
     b.text(EVENT, "subject", subject);
-    // The event's own fields come first in the builder's order of blocks
-    // below, after the server and device blocks of the envelope.
-    b.text(SERVER, "url", &ctx.api);
+    // Who saw it: the privileged service itself, or the session host of
+    // the signed-in person, whose record the service took over IPC
+    b.text(EVENT, "observed_by", if record.forwarded { "session_host" } else { "service" });
+    b.text(SERVER, "url", &endpoint(&ctx.api).unwrap_or_default());
     b.text(DEVICE, "id", &ctx.device_id);
     b.text(DEVICE, "name", &ctx.host_name);
     b.text(DEVICE, "os", &ctx.os);
     b.text(DEVICE, "version", &ctx.version);
     b.text(DEVICE, "product", &snake(&ctx.product));
-    b.text(SERVER, "rendezvous", &ctx.rendezvous);
-    b.text(SERVER, "relay", &ctx.relay);
+    b.text(SERVER, "rendezvous", &endpoint(&ctx.rendezvous).unwrap_or_default());
+    b.text(SERVER, "relay", &endpoint(&ctx.relay).unwrap_or_default());
 
     use DeviceEvent::*;
     match &record.event {
@@ -643,6 +867,7 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> String {
         }
         FileTransfer(t) => {
             session(&mut b, &t.session);
+            b.text(EVENT, "reason", &snake(&t.result));
             b.text(FILE, "direction", &snake(&t.direction));
             b.number(FILE, "count", t.count);
             if let Some(bytes) = t.bytes {
@@ -677,29 +902,34 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> String {
             AccessChange::ApproveMode { old, new } => {
                 b.text(CHANGE, "setting", "approve_mode");
                 b.text(CHANGE, "action", "changed");
-                b.text(CHANGE, "old", old);
-                b.text(CHANGE, "new", new);
+                b.text(CHANGE, "old", &old.map(|m| snake(&m)).unwrap_or_default());
+                b.text(CHANGE, "new", &new.map(|m| snake(&m)).unwrap_or_default());
             }
             AccessChange::VerificationMethod { old, new } => {
                 b.text(CHANGE, "setting", "verification_method");
                 b.text(CHANGE, "action", "changed");
-                b.text(CHANGE, "old", old);
-                b.text(CHANGE, "new", new);
+                b.text(CHANGE, "old", &old.map(|m| snake(&m)).unwrap_or_default());
+                b.text(CHANGE, "new", &new.map(|m| snake(&m)).unwrap_or_default());
             }
         },
         ServerChanged { setting, old, new } => {
             b.text(CHANGE, "setting", &snake(setting));
+            let (o, n) = (endpoint(old), endpoint(new));
+            // A value that isn't an address: changed, without the values
+            let parsed = (o.is_some() || old.trim().is_empty()) && (n.is_some() || new.trim().is_empty());
             b.text(
                 CHANGE,
                 "action",
-                match (old.trim().is_empty(), new.trim().is_empty()) {
-                    (true, false) => "set",
-                    (false, true) => "removed",
+                match (parsed, old.trim().is_empty(), new.trim().is_empty()) {
+                    (true, true, false) => "set",
+                    (true, false, true) => "removed",
                     _ => "changed",
                 },
             );
-            b.text(CHANGE, "old", old);
-            b.text(CHANGE, "new", new);
+            if parsed {
+                b.text(CHANGE, "old", &o.unwrap_or_default());
+                b.text(CHANGE, "new", &n.unwrap_or_default());
+            }
         }
         AuditChanged { setting, on } => {
             b.text(CHANGE, "setting", &snake(setting));
@@ -709,15 +939,21 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> String {
         }
         ServiceStarted | ServiceStopped => {}
         Dropped { count } => {
-            b.number(EVENT, "suppressed", *count);
+            b.number(EVENT, "lost", *count);
         }
     }
     if b.truncated {
         b.text(EVENT, "truncated", "yes");
     }
+    if let Some(err) = b.error {
+        return Err(err);
+    }
     let mut out = String::with_capacity(1024);
     b.root.write(&mut out);
-    out
+    if out.len() >= MAX_LINE {
+        return Err(LineError::TooLong(out.len()));
+    }
+    Ok(out)
 }
 
 fn session(b: &mut Builder, s: &Session) {
@@ -730,6 +966,6 @@ fn session(b: &mut Builder, s: &Session) {
     b.text(SESSION, "from_name", &s.peer.name);
     b.text(SESSION, "from_ip", &s.peer.ip);
     b.text(SESSION, "route", &snake(&s.via.route));
-    b.text(SESSION, "rendezvous_server", &s.via.rendezvous);
-    b.text(SESSION, "relay_server", &s.via.relay);
+    b.text(SESSION, "rendezvous_server", &endpoint(&s.via.rendezvous).unwrap_or_default());
+    b.text(SESSION, "relay_server", &endpoint(&s.via.relay).unwrap_or_default());
 }

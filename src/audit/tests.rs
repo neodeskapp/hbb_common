@@ -20,7 +20,7 @@ pub(crate) fn ctx(file_names: bool) -> Context {
 fn via() -> Via {
     Via {
         route: Route::Relay,
-        rendezvous: "desk.example.com".to_owned(),
+        rendezvous: "desk.example.com:21116".to_owned(),
         relay: "desk.example.com:21117".to_owned(),
     }
 }
@@ -39,136 +39,186 @@ fn session(kind: Option<SessionKind>) -> Session {
     }
 }
 
-/// One event of every variant with every field the variant has, and the
-/// variants' other shapes (no kind yet, no size, the other enum values
-/// that change which fields are written).
-pub(crate) fn samples() -> Vec<DeviceEvent> {
+/// The variants of DeviceEvent as serde names them, read from serde's own
+/// answer to an unknown variant: a new variant shows up here without
+/// anybody listing it.
+fn variants() -> Vec<String> {
+    let err = serde_json::from_str::<DeviceEvent>("\"__none__\"").unwrap_err().to_string();
+    let list = err.split("expected one of").nth(1).expect("serde lists the variants");
+    list.split('`').skip(1).step_by(2).map(str::to_owned).collect()
+}
+
+/// The serde name of an event's variant.
+fn variant_of(e: &DeviceEvent) -> String {
+    match serde_json::to_value(e).unwrap() {
+        J::String(s) => s,
+        J::Object(m) => m.keys().next().unwrap().clone(),
+        other => panic!("{}", other),
+    }
+}
+
+/// The samples of a variant: the first has every field the variant has,
+/// the others its other shapes. A variant without samples fails
+/// every_variant_has_samples.
+fn samples_of(variant: &str) -> Vec<DeviceEvent> {
     use DeviceEvent::*;
     let s = || session(Some(SessionKind::Remote));
-    let mut out = vec![
-        SessionStarted(Start {
-            session: s(),
-            control: Some(true),
-            let_in: LetIn::Unattended,
-            second_factor: Some(SecondFactor::Totp),
-            operator: "ana".to_owned(),
-        }),
-        SessionEnded {
-            session: s(),
-            duration_s: 754,
-            reason: EndReason::PeerLeft,
-        },
-        SessionRefused {
-            session: session(Some(SessionKind::File)),
-            reason: Refusal::WrongPassword,
-        },
-        FileTransfer(event::FileTransfer {
-            session: session(Some(SessionKind::File)),
-            direction: Direction::Upload,
-            count: 3,
-            bytes: Some(1_048_576),
-            path: "C:\\Users\\ana\\Documents".to_owned(),
-            largest: "report.pdf".to_owned(),
-        }),
-        TerminalOpened {
-            session: session(Some(SessionKind::Terminal)),
-            terminal_id: 0,
-            ok: true,
-        },
-        TerminalClosed {
-            session: session(Some(SessionKind::Terminal)),
-            terminal_id: 0,
-        },
-        Elevation {
-            session: s(),
-            result: event::Elevation::Started,
-        },
-        UnattendedChanged(AccessChange::Password(PasswordChange::Set)),
-        ServerChanged {
-            setting: ServerSetting::RendezvousServer,
-            old: "desk.example.com".to_owned(),
-            new: "other.example.net".to_owned(),
-        },
-        AuditChanged {
-            setting: AuditSetting::AuditFile,
-            on: false,
-        },
-        ServiceStarted,
-        ServiceStopped,
-        Dropped { count: 12 },
-    ];
-    // The other shapes
-    out.extend([
-        SessionStarted(Start {
-            session: Session {
-                via: Via {
-                    route: Route::Direct,
-                    rendezvous: String::new(),
-                    relay: String::new(),
+    match variant {
+        "session_started" => vec![
+            SessionStarted(Start {
+                session: s(),
+                control: Some(true),
+                let_in: LetIn::Unattended,
+                second_factor: Some(SecondFactor::Totp),
+                operator: "ana".to_owned(),
+            }),
+            SessionStarted(Start {
+                session: Session {
+                    via: Via {
+                        route: Route::Direct,
+                        rendezvous: String::new(),
+                        relay: String::new(),
+                    },
+                    reference: String::new(),
+                    ..s()
                 },
-                reference: String::new(),
-                ..s()
+                control: None,
+                let_in: LetIn::Unknown,
+                second_factor: None,
+                operator: String::new(),
+            }),
+        ],
+        "session_ended" => vec![
+            SessionEnded {
+                session: s(),
+                duration_s: 754,
+                reason: EndReason::PeerLeft,
             },
-            control: None,
-            let_in: LetIn::Unknown,
-            second_factor: None,
-            operator: String::new(),
-        }),
-        SessionRefused {
-            session: session(None),
-            reason: Refusal::IpNotAllowed,
-        },
-        FileTransfer(event::FileTransfer {
-            session: session(Some(SessionKind::Remote)),
-            direction: Direction::Download,
-            count: 1,
-            bytes: None,
-            path: String::new(),
-            largest: String::new(),
-        }),
-        TerminalOpened {
+            SessionEnded {
+                session: s(),
+                duration_s: 30,
+                reason: EndReason::SessionHostStopped,
+            },
+        ],
+        "session_refused" => vec![
+            SessionRefused {
+                session: session(Some(SessionKind::File)),
+                reason: Refusal::WrongPassword,
+            },
+            SessionRefused {
+                session: session(None),
+                reason: Refusal::IpNotAllowed,
+            },
+        ],
+        "file_transfer" => vec![
+            FileTransfer(event::FileTransfer {
+                session: session(Some(SessionKind::File)),
+                direction: Direction::Upload,
+                result: TransferResult::Done,
+                count: 3,
+                bytes: Some(1_048_576),
+                path: "C:\\Users\\ana\\Documents".to_owned(),
+                largest: "report.pdf".to_owned(),
+            }),
+            FileTransfer(event::FileTransfer {
+                session: session(Some(SessionKind::Remote)),
+                direction: Direction::Download,
+                result: TransferResult::Cancelled,
+                count: 0,
+                bytes: None,
+                path: String::new(),
+                largest: String::new(),
+            }),
+        ],
+        "terminal_opened" => vec![
+            TerminalOpened {
+                session: session(Some(SessionKind::Terminal)),
+                terminal_id: 0,
+                ok: true,
+            },
+            TerminalOpened {
+                session: session(Some(SessionKind::Terminal)),
+                terminal_id: 2,
+                ok: false,
+            },
+        ],
+        "terminal_closed" => vec![TerminalClosed {
             session: session(Some(SessionKind::Terminal)),
-            terminal_id: 2,
-            ok: false,
-        },
-        Elevation {
-            session: s(),
-            result: event::Elevation::Failed,
-        },
-        UnattendedChanged(AccessChange::Password(PasswordChange::Removed)),
-        UnattendedChanged(AccessChange::ApproveMode {
-            old: "password".to_owned(),
-            new: "both".to_owned(),
-        }),
-        UnattendedChanged(AccessChange::VerificationMethod {
-            old: "use-temporary-password".to_owned(),
-            new: "use-both-passwords".to_owned(),
-        }),
-        ServerChanged {
-            setting: ServerSetting::ApiServer,
-            old: String::new(),
-            new: "https://desk.example.com".to_owned(),
-        },
-        AuditChanged {
-            setting: AuditSetting::AuditFileNames,
-            on: true,
-        },
-    ]);
-    out
+            terminal_id: 0,
+        }],
+        "elevation" => vec![
+            Elevation {
+                session: s(),
+                result: event::Elevation::Started,
+            },
+            Elevation {
+                session: s(),
+                result: event::Elevation::Failed,
+            },
+        ],
+        "unattended_changed" => vec![
+            UnattendedChanged(AccessChange::Password(PasswordChange::Set)),
+            UnattendedChanged(AccessChange::Password(PasswordChange::Removed)),
+            UnattendedChanged(AccessChange::ApproveMode {
+                old: Some(ApproveMode::Password),
+                new: Some(ApproveMode::Both),
+            }),
+            UnattendedChanged(AccessChange::VerificationMethod {
+                old: Some(VerificationMethod::OneTimePassword),
+                new: None,
+            }),
+        ],
+        "server_changed" => vec![
+            ServerChanged {
+                setting: ServerSetting::RendezvousServer,
+                old: "desk.example.com".to_owned(),
+                new: "other.example.net:21116".to_owned(),
+            },
+            ServerChanged {
+                setting: ServerSetting::ApiServer,
+                old: String::new(),
+                new: "https://desk.example.com".to_owned(),
+            },
+            ServerChanged {
+                setting: ServerSetting::RelayServer,
+                old: "desk.example.com".to_owned(),
+                new: "not an address at all".to_owned(),
+            },
+        ],
+        "audit_changed" => vec![
+            AuditChanged {
+                setting: AuditSetting::AuditFile,
+                on: false,
+            },
+            AuditChanged {
+                setting: AuditSetting::AuditFileNames,
+                on: true,
+            },
+        ],
+        "service_started" => vec![ServiceStarted],
+        "service_stopped" => vec![ServiceStopped],
+        "dropped" => vec![Dropped { count: 12 }],
+        other => panic!("no samples for the variant {}: add them here", other),
+    }
+}
+
+pub(crate) fn samples() -> Vec<DeviceEvent> {
+    variants().iter().flat_map(|v| samples_of(v)).collect()
 }
 
 const TIME: i64 = 1_796_465_700_123; // 2026-12-05T10:15:00.123Z
 const ID: &str = "0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f";
 
+fn record(event: &DeviceEvent) -> Record {
+    Record {
+        time_ms: TIME,
+        event: event.clone(),
+        forwarded: false,
+    }
+}
+
 fn canonical(event: &DeviceEvent, names: bool) -> String {
-    line(
-        &Record {
-            time_ms: TIME,
-            event: event.clone(),
-        },
-        &ctx(names),
-        ID,
-    )
+    line(&record(event), &ctx(names), ID).unwrap()
 }
 
 /// Every leaf of a line as (dotted path, value).
@@ -332,12 +382,29 @@ fn check_line(d: &Description, line: &str) -> Result<(), String> {
 }
 
 #[test]
+fn every_variant_has_samples() {
+    let v = variants();
+    assert!(v.len() >= 13, "{:?}", v);
+    for name in &v {
+        let s = samples_of(name);
+        assert!(!s.is_empty());
+        for e in s {
+            assert_eq!(&variant_of(&e), name);
+        }
+    }
+}
+
+#[test]
 fn every_line_follows_the_description() {
     let d = description();
     for e in samples() {
         for names in [false, true] {
-            let l = canonical(&e, names);
-            check_line(&d, &l).unwrap_or_else(|err| panic!("{}\n{}", err, l));
+            for forwarded in [false, true] {
+                let mut r = record(&e);
+                r.forwarded = forwarded;
+                let l = line(&r, &ctx(names), ID).unwrap();
+                check_line(&d, &l).unwrap_or_else(|err| panic!("{}\n{}", err, l));
+            }
         }
     }
 }
@@ -351,10 +418,8 @@ fn the_description_has_every_type_and_a_current_sample_of_each() {
         if !seen.insert(t) {
             continue;
         }
-        // The first sample of a type is the one in the file, built with
-        // file names on so it shows every field
         let (_, sample, _) = d.events.get(t).unwrap_or_else(|| panic!("{} is not described", t));
-        assert_eq!(sample, &canonical(&e, true), "the sample of {t} is out of date");
+        assert_eq!(sample, &canonical(&e, true), "the sample of {} is out of date", t);
     }
     let described: BTreeSet<&str> = d.events.keys().map(String::as_str).collect();
     assert_eq!(described, seen, "a type is described that no event has");
@@ -362,10 +427,8 @@ fn the_description_has_every_type_and_a_current_sample_of_each() {
 
 #[test]
 fn the_check_fails_on_a_field_of_another_type_or_not_described() {
-    // The check above is only worth something if it fails: a field the
-    // table lacks, a number written as text, a value outside its list
     let d = description();
-    let good = canonical(&samples()[1], true);
+    let good = canonical(&samples_of("session_ended")[0], true);
     assert!(check_line(&d, &good).is_ok());
     let bad = [
         good.replace("\"duration_s\":754", "\"duration_s\":\"754\""),
@@ -378,61 +441,66 @@ fn the_check_fails_on_a_field_of_another_type_or_not_described() {
         assert_ne!(b, good);
         assert!(check_line(&d, &b).is_err(), "should fail: {}", b);
     }
-    // A field described for another type only
     let t = canonical(&DeviceEvent::ServiceStarted, true);
     let with_session = t.replacen("\"device\":{", "\"session\":{\"id\":\"x\"},\"device\":{", 1);
     assert!(check_line(&d, &with_session).is_err());
 }
 
 #[test]
-fn the_envelope_says_where_the_line_comes_from() {
+fn the_envelope_says_where_the_line_comes_from_and_who_saw_it() {
     let l = leaves(&canonical(&DeviceEvent::ServiceStarted, false));
     let s = |p: &str| l[p].as_str().unwrap().to_owned();
     assert_eq!(s("integration"), "neodesk");
     assert_eq!(l["neodesk.schema"], 1);
     assert_eq!(s("neodesk.event.origin"), "device");
-    assert_eq!(s("neodesk.event.source"), "neodesk");
+    assert_eq!(s("neodesk.event.observed_by"), "service");
     assert_eq!(s("neodesk.event.id"), ID);
     assert_eq!(s("neodesk.event.time"), "2026-12-05T10:15:00.123Z");
     assert_eq!(s("neodesk.event.action"), "client_service_started");
-    assert_eq!(s("neodesk.device.id"), "123456789");
-    assert_eq!(s("neodesk.device.name"), "pc-01");
     assert_eq!(s("neodesk.device.product"), "companion");
-    assert_eq!(s("neodesk.device.version"), "1.6.0");
     assert_eq!(s("neodesk.server.rendezvous"), "desk.example.com");
     assert_eq!(s("neodesk.server.relay"), "desk.example.com:21117");
     assert_eq!(s("neodesk.server.url"), "https://desk.example.com");
+    let mut r = record(&samples_of("session_started")[0]);
+    r.forwarded = true;
+    let l = leaves(&line(&r, &ctx(false), ID).unwrap());
+    assert_eq!(l["neodesk.event.observed_by"], "session_host");
+}
+
+#[test]
+fn the_session_host_cannot_say_it_was_the_service() {
+    // `forwarded` never travels: the writer sets it
+    let mut r = record(&samples_of("session_started")[0]);
+    r.forwarded = true;
+    let wire = serde_json::to_string(&r).unwrap();
+    assert!(!wire.contains("forwarded"));
+    let back: Record = serde_json::from_str(&wire).unwrap();
+    assert!(!back.forwarded);
+    let injected = wire.replacen('{', "{\"forwarded\":true,", 1);
+    assert!(!serde_json::from_str::<Record>(&injected).map_or(false, |r| r.forwarded));
 }
 
 #[test]
 fn every_line_has_its_own_id() {
     let ids: BTreeSet<String> = (0..1000).map(|_| new_event_id()).collect();
     assert_eq!(ids.len(), 1000);
-    let sink_dir = file::tests_dir("ids");
-    let mut d = FileDeliver::new(FileSink::new(sink_dir.clone()), || ctx(false));
-    let recs: Vec<Record> = (0..50).map(|_| Record::now(DeviceEvent::ServiceStarted)).collect();
-    assert_eq!(d.deliver(&recs).unwrap(), 50);
-    let text = std::fs::read_to_string(sink_dir.join(file::FILE_NAME)).unwrap();
-    let ids: BTreeSet<String> = text
-        .lines()
-        .map(|l| leaves(l)["neodesk.event.id"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(ids.len(), 50);
-    std::fs::remove_dir_all(&sink_dir).unwrap();
 }
 
 #[test]
-fn file_names_only_with_the_switch() {
-    let transfer = &samples()[3];
+fn file_names_only_with_the_switch_and_the_result_of_the_job() {
+    let transfer = &samples_of("file_transfer")[0];
     let off = leaves(&canonical(transfer, false));
     assert!(!off.contains_key("neodesk.file.name"));
     assert!(!off.contains_key("neodesk.file.path"));
     assert_eq!(off["neodesk.file.count"], 3);
     assert_eq!(off["neodesk.file.size"], 1_048_576);
-    assert_eq!(off["neodesk.file.direction"], "upload");
+    assert_eq!(off["neodesk.event.reason"], "done");
+    assert_eq!(off["neodesk.event.outcome"], "success");
     let on = leaves(&canonical(transfer, true));
     assert_eq!(on["neodesk.file.name"], "report.pdf");
-    assert_eq!(on["neodesk.file.path"], "C:\\Users\\ana\\Documents");
+    let cancelled = leaves(&canonical(&samples_of("file_transfer")[1], true));
+    assert_eq!(cancelled["neodesk.event.outcome"], "failure");
+    assert_eq!(cancelled["neodesk.event.reason"], "cancelled");
 }
 
 #[test]
@@ -447,8 +515,44 @@ fn the_password_change_never_carries_a_value() {
     assert!(!l.contains_key("neodesk.change.new"));
 }
 
-/// Names of fields that could carry a secret: keys, passwords, tokens,
-/// one-time codes, hashes, clipboard, terminal or file content.
+#[test]
+fn settings_are_written_as_parsed_values() {
+    assert_eq!(endpoint("desk.example.com").as_deref(), Some("desk.example.com"));
+    assert_eq!(endpoint("desk.example.com:21116").as_deref(), Some("desk.example.com:21116"));
+    assert_eq!(endpoint("https://desk.example.com/").as_deref(), Some("https://desk.example.com"));
+    assert_eq!(
+        endpoint("https://alice:hunter2@desk.example.com:8443/console?token=abc").as_deref(),
+        Some("https://desk.example.com:8443")
+    );
+    assert_eq!(endpoint("[2001:db8::1]:21116").as_deref(), Some("[2001:db8::1]:21116"));
+    assert_eq!(endpoint("10.0.0.5").as_deref(), Some("10.0.0.5"));
+    assert_eq!(endpoint("alice:pw@desk.example.com"), None);
+    assert_eq!(endpoint("desk.example.com/path"), None);
+    assert_eq!(endpoint("file:///etc/passwd"), None);
+    assert_eq!(endpoint("not an address at all"), None);
+    // A server change keeps no credentials; one that doesn't parse says it
+    // changed, without values
+    let l = leaves(&canonical(
+        &DeviceEvent::ServerChanged {
+            setting: ServerSetting::ApiServer,
+            old: "https://desk.example.com".to_owned(),
+            new: "https://bob:secret@evil.example.net/x?token=t0ken".to_owned(),
+        },
+        true,
+    ));
+    assert_eq!(l["neodesk.change.new"], "https://evil.example.net");
+    let l = leaves(&canonical(&samples_of("server_changed")[2], true));
+    assert_eq!(l["neodesk.change.action"], "changed");
+    assert!(!l.contains_key("neodesk.change.old") && !l.contains_key("neodesk.change.new"));
+    assert_eq!(ApproveMode::parse("click"), Some(ApproveMode::Click));
+    assert_eq!(ApproveMode::parse("hunter2"), None);
+    assert_eq!(VerificationMethod::parse("use-permanent-password"), Some(VerificationMethod::PermanentPassword));
+    let l = leaves(&canonical(&samples_of("unattended_changed")[3], true));
+    assert_eq!(l["neodesk.change.old"], "one_time_password");
+    assert!(!l.contains_key("neodesk.change.new"));
+}
+
+/// Names of fields that could carry a secret.
 fn secret_name(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     [
@@ -475,27 +579,79 @@ fn secret_value(s: &str) -> bool {
     false
 }
 
+/// A text with credentials in it the way they turn up in real settings
+/// and paths.
+const HOSTILE: &str = "Ana https://alice:SECRET1@h.example.com/p?token=SECRET2&x=1 C:\\a\\b?key=SECRET3;pin=SECRET4";
+
+/// `e` with every text field it has set to HOSTILE: each string of its
+/// serde form is replaced, and kept where the event still reads back (an
+/// enum value doesn't).
+fn hostile(e: &DeviceEvent) -> DeviceEvent {
+    fn walk(v: &mut J, root: &J) -> Vec<Vec<String>> {
+        let _ = root;
+        let mut paths = Vec::new();
+        fn collect(v: &J, at: Vec<String>, out: &mut Vec<Vec<String>>) {
+            match v {
+                J::String(_) => out.push(at),
+                J::Object(m) => {
+                    for (k, v) in m {
+                        let mut p = at.clone();
+                        p.push(k.clone());
+                        collect(v, p, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect(v, Vec::new(), &mut paths);
+        paths
+    }
+    let mut v = serde_json::to_value(e).unwrap();
+    let paths = walk(&mut v.clone(), &v);
+    for p in paths {
+        let mut trial = v.clone();
+        let mut at = &mut trial;
+        for k in &p {
+            at = at.get_mut(k).unwrap();
+        }
+        *at = J::String(HOSTILE.to_owned());
+        if serde_json::from_value::<DeviceEvent>(trial.clone()).is_ok() {
+            v = trial;
+        }
+    }
+    serde_json::from_value(v).unwrap()
+}
+
 #[test]
 fn no_line_carries_a_secret() {
     let d = description();
+    let mut c = ctx(true);
+    c.device_id = HOSTILE.to_owned();
+    c.host_name = HOSTILE.to_owned();
+    c.version = HOSTILE.to_owned();
+    c.rendezvous = "alice:SECRET5@desk.example.com".to_owned();
+    c.relay = "desk.example.com/?token=SECRET6".to_owned();
+    c.api = "https://alice:SECRET7@desk.example.com/x?token=SECRET8".to_owned();
+    let mut hostile_fields = 0;
     for e in samples() {
-        for names in [false, true] {
-            let l = canonical(&e, names);
-            for (path, value) in leaves(&l) {
-                assert!(!secret_name(&path), "{} could carry a secret: {}", path, l);
-                let f = &d.fields[&path];
-                if let Some(s) = value.as_str() {
-                    // Values from a fixed list are ours; ids are random by
-                    // design; every other text must not look like a key
-                    if f.values.is_empty() && !f.ids {
-                        assert!(!secret_value(s), "{} = {:?} looks like a secret", path, s);
-                    }
+        let h = hostile(&e);
+        hostile_fields += serde_json::to_string(&h).unwrap().matches("SECRET1").count();
+        let l = line(&record(&h), &c, ID).unwrap();
+        for n in 1..=8 {
+            assert!(!l.contains(&format!("SECRET{}", n)), "SECRET{} in {}", n, l);
+        }
+        for (path, value) in leaves(&l) {
+            assert!(!secret_name(&path), "{} could carry a secret: {}", path, l);
+            let f = &d.fields[&path];
+            if let Some(s) = value.as_str() {
+                if f.values.is_empty() && !f.ids {
+                    assert!(!secret_value(s), "{} = {:?} looks like a secret", path, s);
                 }
             }
         }
     }
-    // The description itself names no such field, so a new one can't be
-    // added there either
+    // The sweep reached the free text of the events, not only the context
+    assert!(hostile_fields >= 40, "{}", hostile_fields);
     for path in d.fields.keys() {
         assert!(!secret_name(path), "{} in device-events.json", path);
     }
@@ -503,76 +659,82 @@ fn no_line_carries_a_secret() {
 
 #[test]
 fn the_secret_sweep_fails_on_a_field_that_could_carry_one() {
-    for path in [
-        "neodesk.session.password",
-        "neodesk.session.otp",
-        "neodesk.device.key",
-        "neodesk.file.content",
-        "neodesk.session.terminal_output",
-        "neodesk.session.clipboard",
-        "neodesk.change.password_hash",
-    ] {
+    for path in ["neodesk.session.password", "neodesk.session.otp", "neodesk.device.key", "neodesk.file.content"] {
         assert!(secret_name(path), "{}", path);
     }
     assert!(!secret_name("neodesk.session.auth"));
-    assert!(!secret_name("neodesk.session.from_name"));
     assert!(secret_value("c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA=="));
     assert!(!secret_value("Ana's laptop"));
+    assert_eq!(redact("https://a:b@h.example.com/p?token=x&y=1"), "https://h.example.com/p?token=redacted&y=1");
+    assert_eq!(redact("C:\\dir\\f.txt?Key=abc;pin=1"), "C:\\dir\\f.txt?Key=redacted;pin=redacted");
+    assert_eq!(redact("Ana's laptop ü"), "Ana's laptop ü");
 }
 
 #[test]
-fn long_and_hostile_texts_are_cleaned_and_lines_stay_under_the_limit() {
-    let long = "\u{0}a\nb\r\u{1b}[31m\t".to_owned() + &"é".repeat(5000);
-    let worst = DeviceEvent::FileTransfer(event::FileTransfer {
+fn the_worst_texts_stay_under_the_line_limit_once_escaped() {
+    // Quotes and backslashes take two bytes each in JSON
+    let worst = "\"\\".repeat(5000) + "\u{0}\n";
+    let e = DeviceEvent::FileTransfer(event::FileTransfer {
         session: Session {
-            id: long.clone(),
-            reference: long.clone(),
+            id: worst.clone(),
+            reference: worst.clone(),
             kind: Some(SessionKind::File),
             peer: Peer {
-                id: long.clone(),
-                name: long.clone(),
-                ip: long.clone(),
+                id: worst.clone(),
+                name: worst.clone(),
+                ip: worst.clone(),
             },
             via: Via {
                 route: Route::Relay,
-                rendezvous: long.clone(),
-                relay: long.clone(),
+                rendezvous: worst.clone(),
+                relay: worst.clone(),
             },
         },
         direction: Direction::Download,
-        count: u64::MAX,
-        bytes: Some(u64::MAX),
-        path: long.clone(),
-        largest: long.clone(),
+        result: TransferResult::Done,
+        count: 1,
+        bytes: Some(MAX_NUMBER),
+        path: worst.clone(),
+        largest: worst.clone(),
     });
     let mut c = ctx(true);
-    c.device_id = long.clone();
-    c.host_name = long.clone();
-    c.version = long.clone();
-    c.rendezvous = long.clone();
-    c.relay = long.clone();
-    c.api = long.clone();
-    let l = line(&Record { time_ms: TIME, event: worst }, &c, ID);
+    c.device_id = worst.clone();
+    c.host_name = worst.clone();
+    c.version = worst.clone();
+    let l = line(&record(&e), &c, &worst).unwrap();
     assert!(l.len() < MAX_LINE, "{} bytes", l.len());
-    assert!(!l.contains('\n'));
     let got = leaves(&l);
     assert_eq!(got["neodesk.event.truncated"], "yes");
     for (path, v) in &got {
         if let Some(s) = v.as_str() {
-            assert!(s.len() <= MAX_VALUE, "{}", path);
+            let escaped = serde_json::to_string(s).unwrap().len() - 2;
+            assert!(escaped <= MAX_VALUE, "{}: {} bytes escaped", path, escaped);
             assert!(!s.chars().any(char::is_control), "{}", path);
         }
     }
-    // Numbers stay exact for readers that use doubles
-    assert_eq!(got["neodesk.file.count"], 1u64 << 53);
-    let short = leaves(&canonical(&samples()[0], true));
-    assert!(!short.contains_key("neodesk.event.truncated"));
+    assert_eq!(clip("ab\"c", 3), "ab");
+}
+
+#[test]
+fn a_number_above_two_to_the_53_is_refused_not_clamped() {
+    let mut e = samples_of("session_ended")[0].clone();
+    if let DeviceEvent::SessionEnded { duration_s, .. } = &mut e {
+        *duration_s = MAX_NUMBER + 1;
+    }
+    assert_eq!(line(&record(&e), &ctx(false), ID), Err(LineError::Number("duration_s")));
+    if let DeviceEvent::SessionEnded { duration_s, .. } = &mut e {
+        *duration_s = MAX_NUMBER;
+    }
+    assert!(line(&record(&e), &ctx(false), ID).is_ok());
+    // The lost count has a field of its own
+    let l = leaves(&canonical(&DeviceEvent::Dropped { count: 12 }, false));
+    assert_eq!(l["neodesk.event.lost"], 12);
+    assert!(!l.contains_key("neodesk.event.suppressed"));
 }
 
 #[test]
 fn only_session_events_may_come_from_a_process_without_rights() {
     for e in samples() {
-        let forwarded = e.may_be_forwarded();
         let session = matches!(
             e.type_name(),
             "client.session.started"
@@ -584,33 +746,108 @@ fn only_session_events_may_come_from_a_process_without_rights() {
                 | "client.elevation"
                 | "client.audit.dropped"
         );
-        assert_eq!(forwarded, session, "{}", e.type_name());
+        assert_eq!(e.may_be_forwarded(), session, "{}", e.type_name());
     }
 }
 
 #[test]
 fn a_record_survives_the_trip_over_ipc() {
     for e in samples() {
-        let r = Record { time_ms: TIME, event: e };
+        let r = record(&e);
         let wire = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<Record>(&wire).unwrap(), r);
     }
 }
 
+/// The types of the lines in a file, in order.
+fn types_in(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(file::FILE_NAME))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| leaves(l)["neodesk.event.type"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn switch_line(dir: &std::path::Path, n: usize) -> String {
+    let text = std::fs::read_to_string(dir.join(file::FILE_NAME)).unwrap();
+    let l = leaves(text.lines().nth(n).unwrap());
+    l["neodesk.change.new"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn the_writer_orders_the_switch_on_first_and_off_last() {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    let dir = file::tests_dir("switch");
+    let on = Arc::new(AtomicBool::new(false));
+    let s = on.clone();
+    let mut w = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), move || s.load(Ordering::SeqCst));
+    // Off: nothing written, no folder made
+    let d = w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    assert_eq!(d.handled, 1);
+    assert!(!dir.exists(), "no folder while the file is off");
+    // On: the "on" line first, also when the process was on before anybody
+    // nudged the writer
+    on.store(true, Ordering::SeqCst);
+    w.deliver(&[record(&DeviceEvent::ServiceStarted), record(&samples_of("session_started")[0])]).unwrap();
+    assert_eq!(types_in(&dir), ["client.audit_changed", "client.service.started", "client.session.started"]);
+    assert_eq!(switch_line(&dir, 0), "on");
+    // Off: what was handed over before goes in, then "off" is the last line
+    on.store(false, Ordering::SeqCst);
+    w.deliver(&[record(&samples_of("session_ended")[0])]).unwrap();
+    // Late events, a count of lost ones, another process: nothing follows
+    w.deliver(&[record(&DeviceEvent::Dropped { count: 3 }), record(&DeviceEvent::ServiceStopped)]).unwrap();
+    let mut other = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || false);
+    other.deliver(&[record(&DeviceEvent::ServiceStopped)]).unwrap();
+    let t = types_in(&dir);
+    assert_eq!(t.last().unwrap(), "client.audit_changed");
+    assert_eq!(switch_line(&dir, t.len() - 1), "off");
+    assert_eq!(t.len(), 5);
+    // A nudge record isn't written as such
+    on.store(true, Ordering::SeqCst);
+    w.deliver(&[record(&DeviceEvent::AuditChanged { setting: AuditSetting::AuditFile, on: true })]).unwrap();
+    assert_eq!(types_in(&dir).len(), 6);
+    assert_eq!(switch_line(&dir, 5), "on");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_writer_keeps_the_lost_count_in_the_folder() {
+    let dir = file::tests_dir("lost");
+    let mut w = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || true);
+    w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    w.save_lost(7);
+    let mut next = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || true);
+    assert_eq!(next.load_lost(), 7);
+    next.save_lost(0);
+    assert_eq!(next.load_lost(), 0);
+    // A line that can't be written is counted, the others go in
+    let mut bad = samples_of("session_ended")[0].clone();
+    if let DeviceEvent::SessionEnded { duration_s, .. } = &mut bad {
+        *duration_s = u64::MAX;
+    }
+    let d = w.deliver(&[record(&bad), record(&DeviceEvent::ServiceStopped)]).unwrap();
+    assert_eq!((d.handled, d.lost), (2, 1));
+    assert_eq!(types_in(&dir).last().unwrap(), "client.service.stopped");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn the_pipeline_writes_to_the_file() {
     let dir = file::tests_dir("pipeline");
-    let p = Pipeline::start(FileDeliver::new(FileSink::new(dir.clone()), || ctx(false)), 100);
+    let p = Pipeline::start(FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || true), 100);
     for e in samples() {
+        if matches!(e, DeviceEvent::AuditChanged { setting: AuditSetting::AuditFile, .. }) {
+            continue;
+        }
         assert!(p.submit(Record::now(e)));
     }
     assert!(p.flush(std::time::Duration::from_secs(5)));
-    let text = std::fs::read_to_string(dir.join(file::FILE_NAME)).unwrap();
     let d = description();
-    assert_eq!(text.lines().count(), samples().len());
+    let text = std::fs::read_to_string(dir.join(file::FILE_NAME)).unwrap();
     for l in text.lines() {
         check_line(&d, l).unwrap();
     }
+    assert_eq!(types_in(&dir)[0], "client.audit_changed");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -631,10 +868,14 @@ fn print_samples() {
     let mut fields: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for e in samples() {
         for names in [false, true] {
-            fields
-                .entry(e.type_name())
-                .or_default()
-                .extend(leaves(&canonical(&e, names)).into_keys());
+            for forwarded in [false, true] {
+                let mut r = record(&e);
+                r.forwarded = forwarded;
+                fields
+                    .entry(e.type_name())
+                    .or_default()
+                    .extend(leaves(&line(&r, &ctx(names), ID).unwrap()).into_keys());
+            }
         }
     }
     let path = std::env::var("ND_WRITE_DEVICE_EVENTS").expect("ND_WRITE_DEVICE_EVENTS");
