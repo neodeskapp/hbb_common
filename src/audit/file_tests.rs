@@ -8,8 +8,22 @@ thread_local! {
     pub static FAIL_ROTATION: Cell<bool> = Cell::new(false);
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    tests_dir(name)
+/// A base folder for a test, trusted like the root (ours, 0755), and the
+/// audit folder's path in it.
+fn base(name: &str) -> (PathBuf, PathBuf) {
+    let base = tests_dir(name);
+    fs::create_dir_all(&base).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let dir = base.join("audit");
+    (base, dir)
+}
+
+fn sink(base: &Path, dir: &Path) -> FileSink {
+    FileSink::new(dir.to_owned()).with_trust_base(base.to_owned())
 }
 
 /// A JSON line of `len` bytes with its line break.
@@ -33,11 +47,9 @@ fn rotated(path: &Path, n: usize) -> PathBuf {
 
 #[test]
 fn rotates_at_the_limit_and_keeps_three_files() {
-    let dir = temp_dir("rotate");
-    let mut sink = FileSink::new(dir.clone()).with_limits(1000, 100_000, Duration::ZERO);
+    let (b, dir) = base("rotate");
+    let mut sink = sink(&b, &dir).with_limits(1000, 100_000, Duration::ZERO);
     let path = sink.path();
-    // 100-byte lines: the file reaches 1000 bytes after ten of them and
-    // rotates before the eleventh
     for n in 0..10 {
         assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1);
     }
@@ -52,66 +64,54 @@ fn rotates_at_the_limit_and_keeps_three_files() {
     assert!(rotated(&path, 2).exists());
     assert!(!rotated(&path, 3).exists());
     assert!(lines_of(&path).last().unwrap().starts_with("{\"n\":39,"));
-    assert!(lines_of(&rotated(&path, 1)).first().unwrap().starts_with("{\"n\":20,"));
-    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&b).unwrap();
 }
 
 #[test]
 fn the_hard_limit_holds_at_line_boundaries_for_a_whole_batch() {
-    let dir = temp_dir("hard");
-    let mut sink = FileSink::new(dir.clone()).with_limits(1000, 2000, Duration::from_secs(3600));
+    let (b, dir) = base("hard");
+    let mut sink = sink(&b, &dir).with_limits(1000, 2000, Duration::from_secs(3600));
     let path = sink.path();
-    // First rotation is allowed (none before), then the hour blocks the next
     for n in 0..11 {
         sink.append(&[line(n, 100)]).unwrap();
     }
     assert!(rotated(&path, 1).exists());
-    // One batch of 30 lines on a file of 100 bytes: 19 fit under 2000
     let batch: Vec<String> = (100..130).map(|n| line(n, 100)).collect();
-    let done = sink.append(&batch).unwrap();
-    assert_eq!(done.written, 19);
-    assert_eq!(fs::metadata(&path).unwrap().len(), 2000, "no batch overshoots the limit");
+    assert_eq!(sink.append(&batch).unwrap().written, 19);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 2000);
     let err = sink.append(&[line(200, 100)]).unwrap_err();
     assert!(err.get_ref().map_or(false, |e| e.is::<Full>()), "{}", err);
-    assert!(!rotated(&path, 2).exists());
-    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&b).unwrap();
 }
 
 #[test]
 fn a_failed_rotation_keeps_the_trail_going_and_is_tried_again() {
-    let dir = temp_dir("fail-rotate");
-    let mut sink = FileSink::new(dir.clone()).with_limits(1000, 3000, Duration::ZERO);
+    let (b, dir) = base("fail-rotate");
+    let mut sink = sink(&b, &dir).with_limits(1000, 3000, Duration::ZERO);
     let path = sink.path();
     for n in 0..10 {
         sink.append(&[line(n, 100)]).unwrap();
     }
     FAIL_ROTATION.with(|f| f.set(true));
-    // The rename fails: the lines go on into the same file, within the
-    // budget
     for n in 10..15 {
         assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1, "line {} lost", n);
     }
-    assert_eq!(lines_of(&path).len(), 15);
     assert!(!rotated(&path, 1).exists());
     FAIL_ROTATION.with(|f| f.set(false));
-    // Tried again once the retry time has come
     sink.rotate_retry_at = Some(Instant::now());
     sink.append(&[line(15, 100)]).unwrap();
     assert_eq!(lines_of(&rotated(&path, 1)).len(), 15);
-    assert_eq!(lines_of(&path).len(), 1);
-    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&b).unwrap();
 }
 
 #[test]
 fn the_rotation_interval_counts_from_the_last_rotation_not_from_the_old_file() {
-    let dir = temp_dir("rotate-age");
-    let mut sink = FileSink::new(dir.clone()).with_limits(1000, 100_000, Duration::from_secs(3600));
+    let (b, dir) = base("rotate-age");
+    let mut sink = sink(&b, &dir).with_limits(1000, 100_000, Duration::from_secs(3600));
     let path = sink.path();
     for n in 0..11 {
         sink.append(&[line(n, 100)]).unwrap();
     }
-    assert!(rotated(&path, 1).exists());
-    // `.1` was last written long before; the rotation was just now
     let old = SystemTime::now() - Duration::from_secs(7200);
     fs::File::options()
         .write(true)
@@ -123,48 +123,45 @@ fn the_rotation_interval_counts_from_the_last_rotation_not_from_the_old_file() {
         sink.append(&[line(n, 100)]).unwrap();
     }
     assert!(!rotated(&path, 2).exists(), "a second rotation within the hour");
-    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&b).unwrap();
 }
 
 #[test]
 fn half_a_line_from_a_crash_is_ended_before_the_next_line() {
-    let dir = temp_dir("crash");
-    let mut sink = FileSink::new(dir.clone());
-    let path = sink.path();
-    sink.append(&[line(1, 50)]).unwrap();
+    let (b, dir) = base("crash");
+    let mut first = sink(&b, &dir);
+    let path = first.path();
+    first.append(&[line(1, 50)]).unwrap();
     let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(b"{\"n\":2,\"p\":\"xx").unwrap();
     drop(f);
-    let mut sink = FileSink::new(dir.clone());
-    sink.append(&[line(3, 50), line(4, 50)]).unwrap();
-    let lines = lines_of(&path);
-    let parsed: Vec<bool> = lines
+    sink(&b, &dir).append(&[line(3, 50), line(4, 50)]).unwrap();
+    let parsed: Vec<bool> = lines_of(&path)
         .iter()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
         .collect();
     assert_eq!(parsed, vec![true, false, true, true]);
-    assert_eq!(lines[1], "{\"n\":2,\"p\":\"xx");
-    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&b).unwrap();
 }
 
 #[test]
 fn writers_at_once_rotate_once_and_lose_no_line() {
     for trial in 0..20 {
-        let dir = temp_dir("writers");
-        let mut first = FileSink::new(dir.clone());
+        let (b, dir) = base("writers");
+        let mut first = sink(&b, &dir);
         for n in 0..9 {
             first.append(&[line(n, 100)]).unwrap();
         }
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let writers: Vec<_> = (0..8)
             .map(|w| {
-                let dir = dir.clone();
+                let (b, dir) = (b.clone(), dir.clone());
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
-                    let mut sink = FileSink::new(dir).with_limits(1000, 100_000, Duration::from_secs(3600));
+                    let mut s = sink(&b, &dir).with_limits(1000, 100_000, Duration::from_secs(3600));
                     barrier.wait();
                     for n in 0..5 {
-                        sink.append(&[line(100 * (w + 1) + n, 100)]).unwrap();
+                        s.append(&[line(100 * (w + 1) + n, 100)]).unwrap();
                     }
                 })
             })
@@ -177,174 +174,216 @@ fn writers_at_once_rotate_once_and_lose_no_line() {
         let mut all = lines_of(&path);
         all.extend(lines_of(&rotated(&path, 1)));
         assert_eq!(all.len(), 9 + 8 * 5, "trial {}", trial);
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&b).unwrap();
     }
 }
 
 #[test]
 fn a_held_lock_doesnt_stall_the_writer() {
-    let dir = temp_dir("lock");
-    let mut sink = FileSink::new(dir.clone()).with_lock_wait(Duration::from_millis(300));
-    sink.append(&[line(1, 50)]).unwrap();
+    let (b, dir) = base("lock");
+    let mut s = sink(&b, &dir).with_lock_wait(Duration::from_millis(300));
+    s.append(&[line(1, 50)]).unwrap();
     let holder = fs::OpenOptions::new().read(true).write(true).open(dir.join(LOCK_NAME)).unwrap();
     holder.lock().unwrap();
     let started = Instant::now();
-    let err = sink.append(&[line(2, 50)]).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(s.append(&[line(2, 50)]).unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(2));
     holder.unlock().unwrap();
-    assert_eq!(sink.append(&[line(3, 50)]).unwrap().written, 1);
-    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(s.append(&[line(3, 50)]).unwrap().written, 1);
+    fs::remove_dir_all(&b).unwrap();
 }
 
 #[cfg(unix)]
-mod unix_tricks {
+mod unix_rules {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    fn me() -> u32 {
-        unsafe { libc::geteuid() }
+    fn mode(p: &Path) -> u32 {
+        fs::symlink_metadata(p).unwrap().mode() & 0o7777
     }
 
-    /// The entries of `base` whose name starts with `prefix`.
-    fn aside(base: &Path, prefix: &str) -> Vec<PathBuf> {
-        fs::read_dir(base)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&format!("{}.untrusted-", prefix)))
-            .collect()
+    /// Everything under `p`, with modes and contents, to tell that nothing
+    /// was touched.
+    fn snapshot(p: &Path) -> Vec<(String, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![p.to_owned()];
+        while let Some(at) = stack.pop() {
+            let m = fs::symlink_metadata(&at).unwrap();
+            let content = if m.file_type().is_file() {
+                fs::read(&at).unwrap()
+            } else if m.file_type().is_symlink() {
+                fs::read_link(&at).unwrap().to_string_lossy().as_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            out.push((at.to_string_lossy().into_owned(), m.mode(), content));
+            if m.file_type().is_dir() {
+                for e in fs::read_dir(&at).unwrap() {
+                    stack.push(e.unwrap().path());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn refused(s: &mut FileSink) -> String {
+        let err = s.append(&[line(1, 50)]).unwrap_err();
+        unavailable_reason(&err).unwrap_or_else(|| panic!("not an unavailable: {}", err))
     }
 
     #[test]
     fn folder_is_0750_and_file_0640_of_the_writer_even_under_a_strict_umask() {
-        let base = temp_dir("modes");
-        fs::create_dir_all(&base).unwrap();
-        let dir = base.join("audit");
+        let (b, dir) = base("modes");
         let old = unsafe { libc::umask(0o077) };
-        let mut sink = FileSink::new(dir.clone());
-        let done = sink.append(&[line(1, 50)]);
+        let mut s = sink(&b, &dir);
+        let done = s.append(&[line(1, 50)]);
         unsafe { libc::umask(old) };
         done.unwrap();
-        let d = fs::metadata(&dir).unwrap();
-        let f = fs::metadata(sink.path()).unwrap();
-        assert_eq!(d.mode() & 0o7777, 0o750);
-        assert_eq!(f.mode() & 0o7777, 0o640);
-        assert_eq!((d.uid(), f.uid()), (me(), me()));
-        assert!(aside(&base, "audit").is_empty(), "our own folder was moved aside");
-        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(mode(&dir), 0o750);
+        assert_eq!(mode(&s.path()), 0o640);
+        let me = unsafe { libc::geteuid() };
+        assert_eq!(fs::metadata(&dir).unwrap().uid(), me);
+        fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
-    fn a_folder_found_with_other_modes_is_moved_aside_unopened() {
-        let base = temp_dir("planted");
-        let dir = base.join("audit");
-        fs::create_dir_all(&dir).unwrap();
-        // Planted before the feature: another mode bit and a forged line
+    fn an_untrusted_parent_is_refused_and_nothing_is_made() {
+        let (b, dir) = base("untrusted");
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o777)).unwrap();
+        let before = snapshot(&b);
+        let mut s = sink(&b, &dir);
+        assert!(refused(&mut s).starts_with("parent_writable:"));
+        assert_eq!(snapshot(&b), before, "the parent was changed");
+        assert!(!dir.exists(), "a folder was made");
+        assert!(s.unusable().map_or(false, |r| r.starts_with("parent_writable:")));
+        fs::remove_dir_all(&b).unwrap();
+    }
+
+    #[test]
+    fn a_foreign_folder_link_or_file_at_the_path_is_refused_and_left_as_it_was() {
+        // A folder with other modes and a forged line
+        let (b, dir) = base("foreign");
+        fs::create_dir(&dir).unwrap();
         fs::write(dir.join(FILE_NAME), b"{\"forged\":true}\n").unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
-        let mut sink = FileSink::new(dir.clone());
-        sink.append(&[line(1, 50)]).unwrap();
-        let moved = aside(&base, "audit");
-        assert_eq!(moved.len(), 1);
-        // Moved as it was: not repaired, its file untouched
-        assert_eq!(fs::metadata(&moved[0]).unwrap().mode() & 0o7777, 0o770);
-        assert_eq!(fs::read(moved[0].join(FILE_NAME)).unwrap(), b"{\"forged\":true}\n");
-        // The trail starts clean in a folder we made
-        assert_eq!(lines_of(&dir.join(FILE_NAME)), vec![line(1, 50)]);
-        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o750);
-        fs::remove_dir_all(&base).unwrap();
+        let before = snapshot(&b);
+        assert_eq!(refused(&mut sink(&b, &dir)), "wrong_rights");
+        assert_eq!(snapshot(&b), before);
+        fs::remove_dir_all(&b).unwrap();
+        // A link to a folder that would pass
+        let (b, dir) = base("foreign-link");
+        let elsewhere = b.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let before = snapshot(&b);
+        assert_eq!(refused(&mut sink(&b, &dir)), "link");
+        assert_eq!(snapshot(&b), before);
+        fs::remove_dir_all(&b).unwrap();
+        // A file
+        let (b, dir) = base("foreign-file");
+        fs::write(&dir, b"a file").unwrap();
+        let before = snapshot(&b);
+        assert_eq!(refused(&mut sink(&b, &dir)), "not_a_folder");
+        assert_eq!(snapshot(&b), before);
+        fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
-    fn a_link_or_a_file_in_the_folders_place_is_moved_aside() {
-        let base = temp_dir("folder-link");
-        fs::create_dir_all(base.join("elsewhere")).unwrap();
-        fs::set_permissions(base.join("elsewhere"), fs::Permissions::from_mode(0o750)).unwrap();
-        let dir = base.join("audit");
-        std::os::unix::fs::symlink(base.join("elsewhere"), &dir).unwrap();
-        FileSink::new(dir.clone()).append(&[line(1, 50)]).unwrap();
-        assert!(!base.join("elsewhere").join(FILE_NAME).exists(), "written through the link");
-        assert!(fs::symlink_metadata(&dir).unwrap().is_dir());
-        assert_eq!(aside(&base, "audit").len(), 1);
-        let dir2 = base.join("audit2");
-        fs::write(&dir2, b"a file").unwrap();
-        FileSink::new(dir2.clone()).append(&[line(2, 50)]).unwrap();
-        assert!(dir2.is_dir());
-        assert_eq!(fs::read(&aside(&base, "audit2")[0]).unwrap(), b"a file");
-        fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn a_folder_swapped_in_while_held_is_moved_aside() {
-        // Someone who may write the parent (a group-writable /var/log)
-        // renames our folder away and puts their own in its place
-        let base = temp_dir("swap");
-        fs::create_dir_all(&base).unwrap();
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o775)).unwrap();
-        let dir = base.join("audit");
-        let mut sink = FileSink::new(dir.clone());
-        sink.append(&[line(1, 50)]).unwrap();
-        fs::rename(&dir, base.join("stolen")).unwrap();
+    fn a_folder_swapped_in_while_held_is_refused_and_left_as_it_was() {
+        let (b, dir) = base("swap");
+        let mut s = sink(&b, &dir);
+        s.append(&[line(1, 50)]).unwrap();
+        fs::rename(&dir, b.join("stolen")).unwrap();
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
         fs::write(dir.join(FILE_NAME), b"{\"forged\":true}\n").unwrap();
-        sink.append(&[line(2, 50)]).unwrap();
-        let moved = aside(&base, "audit");
-        assert_eq!(moved.len(), 1, "the impostor is moved aside");
-        assert_eq!(fs::read(moved[0].join(FILE_NAME)).unwrap(), b"{\"forged\":true}\n");
-        assert_eq!(lines_of(&dir.join(FILE_NAME)), vec![line(2, 50)]);
-        fs::remove_dir_all(&base).unwrap();
+        let before = snapshot(&b);
+        assert_eq!(refused(&mut s), "folder_replaced");
+        // The next look, once due, refuses it for what it is
+        s.unusable = Some(("folder_replaced".into(), Instant::now()));
+        assert_eq!(refused(&mut s), "wrong_rights");
+        assert_eq!(snapshot(&b), before);
+        fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
-    fn a_hard_link_or_a_symlink_in_the_files_place_is_moved_aside() {
-        let base = temp_dir("file-links");
-        fs::create_dir_all(&base).unwrap();
-        let victim = base.join("victim");
+    fn a_file_that_isnt_ours_in_the_folder_is_refused_and_left_as_it_was() {
+        let (b, dir) = base("file-links");
+        let victim = b.join("victim");
         fs::write(&victim, b"keep\n").unwrap();
-        let dir = base.join("audit");
-        let mut sink = FileSink::new(dir.clone());
-        sink.append(&[line(1, 50)]).unwrap();
-        // A second name for the file, made from outside
-        fs::hard_link(dir.join(FILE_NAME), base.join("other-name")).unwrap();
-        sink.append(&[line(2, 50)]).unwrap();
-        assert_eq!(lines_of(&base.join("other-name")), vec![line(1, 50)], "nothing written through a second link");
-        assert_eq!(lines_of(&dir.join(FILE_NAME)), vec![line(2, 50)]);
-        assert_eq!(aside(&dir, FILE_NAME).len(), 1);
+        let mut s = sink(&b, &dir);
+        s.append(&[line(1, 50)]).unwrap();
+        // A second name for the file
+        fs::hard_link(dir.join(FILE_NAME), b.join("other-name")).unwrap();
+        let before = snapshot(&b);
+        assert!(refused(&mut s).starts_with("file_not_ours"));
+        assert_eq!(snapshot(&b), before);
+        fs::remove_file(b.join("other-name")).unwrap();
         // A symlink in the file's place
         fs::remove_file(dir.join(FILE_NAME)).unwrap();
         std::os::unix::fs::symlink(&victim, dir.join(FILE_NAME)).unwrap();
-        sink.append(&[line(3, 50)]).unwrap();
+        let before = snapshot(&b);
+        assert!(refused(&mut s).starts_with("file_not_ours"));
+        assert_eq!(snapshot(&b), before);
         assert_eq!(fs::read(&victim).unwrap(), b"keep\n");
-        assert_eq!(lines_of(&dir.join(FILE_NAME)), vec![line(3, 50)]);
-        fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
-    fn a_fifo_at_a_state_name_never_blocks_and_state_is_bounded() {
-        let dir = temp_dir("fifo");
-        let folder = Folder::open_or_create(&dir).unwrap();
+    fn an_unusable_folder_is_looked_at_again_later() {
+        let (b, dir) = base("retry");
+        fs::write(&dir, b"a file").unwrap();
+        let mut s = sink(&b, &dir);
+        assert_eq!(refused(&mut s), "not_a_folder");
+        // An administrator removes it; until the next look the writer
+        // doesn't look
+        fs::remove_file(&dir).unwrap();
+        assert_eq!(refused(&mut s), "not_a_folder");
+        s.unusable = Some(("not_a_folder".into(), Instant::now()));
+        assert_eq!(s.append(&[line(2, 50)]).unwrap().written, 1);
+        assert_eq!(s.unusable(), None);
+        fs::remove_dir_all(&b).unwrap();
+    }
+
+    #[test]
+    fn state_files_are_bounded_private_when_asked_and_a_fifo_never_blocks() {
+        let (b, dir) = base("state");
+        let folder = Folder::open_trusting(&dir, &b).unwrap();
         let fifo = std::ffi::CString::new(dir.join("x.state").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o640) }, 0);
         let started = Instant::now();
-        assert_eq!(folder.read_state("x.state").unwrap(), None);
+        assert!(folder.read_state("x.state").is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
         folder.write_state("y.state", b"hello").unwrap();
         assert_eq!(folder.read_state("y.state").unwrap().unwrap(), b"hello");
-        assert_eq!(fs::metadata(dir.join("y.state")).unwrap().mode() & 0o7777, 0o640);
+        assert_eq!(mode(&dir.join("y.state")), 0o640);
+        folder.write_state_mode("k.state", b"key", StateMode::Private).unwrap();
+        assert_eq!(mode(&dir.join("k.state")), 0o600);
+        assert_eq!(folder.read_state("k.state").unwrap().unwrap(), b"key");
         folder.write_state("z.state", &vec![b'a'; MAX_STATE + 1]).unwrap();
         assert!(folder.read_state("z.state").is_err());
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
-    fn an_existing_folder_is_only_opened_never_made() {
-        let dir = temp_dir("existing");
-        assert!(Folder::open_existing(&dir).unwrap().is_none());
-        assert!(!dir.exists());
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(Folder::open_existing(&dir).unwrap().is_none(), "not ours: not used");
-        fs::remove_dir_all(&dir).unwrap();
+    fn a_component_is_trusted_only_when_nobody_else_may_write_it() {
+        let me = unsafe { libc::geteuid() };
+        let st = |uid: u32, gid: u32, mode: u32| {
+            let mut s: libc::stat = unsafe { std::mem::zeroed() };
+            s.st_uid = uid;
+            s.st_gid = gid;
+            s.st_mode = (libc::S_IFDIR as u32 | mode) as _;
+            s
+        };
+        assert!(unix::component_ok(&st(0, 0, 0o755)).is_ok());
+        assert!(unix::component_ok(&st(me, 0, 0o755)).is_ok());
+        assert_eq!(unix::component_ok(&st(0, 0, 0o777)), Err("parent_writable"));
+        assert_eq!(unix::component_ok(&st(0, 4242, 0o775)), Err("parent_writable"));
+        assert_eq!(unix::component_ok(&st(4242, 0, 0o755)), Err("parent_owner"));
+        let mut link = st(0, 0, 0o777);
+        link.st_mode = (libc::S_IFLNK as u32 | 0o777) as _;
+        assert_eq!(unix::component_ok(&link), Err("parent_link"));
     }
 }

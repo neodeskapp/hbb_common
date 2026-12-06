@@ -3,55 +3,62 @@
 //!
 //! # The folder
 //!
-//! The folder is made by the writing process (root, or LocalSystem on
-//! Windows) with its final rights in the call that creates it: on Linux
-//! and macOS owner and group of the writer, mode 0750; on Windows owner
-//! Administrators and a protected list that grants SYSTEM and
-//! Administrators and nobody else. Whatever is found at the path that
-//! isn't exactly that (another owner, another mode bit or entry, a link,
-//! a junction, a file) is moved aside under a random name without being
-//! opened or changed, and a new folder is made. Nothing found there is
-//! trusted or repaired.
+//! The folder lives where only administrators can create anything:
+//! `%ProgramFiles%\NeoDesk Audit` on Windows (the 64-bit Program Files,
+//! from its known folder), `/var/lib/neodesk-audit` on Linux and
+//! `/Library/Logs/NeoDesk Audit` on macOS. Before the writer creates or
+//! uses it, it checks the parent chain up to the root: every component a
+//! folder, no link or reparse point, owned by root (on Windows SYSTEM,
+//! Administrators or TrustedInstaller), and writable by nobody else (the
+//! admin group of macOS counts as administrators). A missing folder is
+//! made with its final rights in the creating call: owner and group of
+//! the writer and 0750 on Linux and macOS; owner Administrators and a
+//! protected list for SYSTEM and Administrators only on Windows.
 //!
-//! The writer holds the folder open ([`Folder`]) and does every open,
-//! create, rename and delete inside it relative to that handle: `openat`
-//! and `renameat` on Linux and macOS; on Windows the handle is opened
-//! without delete sharing, so nobody can rename or replace the folder
-//! while it is held, and names inside it are opened without following a
-//! reparse point. Before every batch it checks that the path still names
-//! the folder it holds; a folder put in its place is moved aside. Files
-//! inside must be regular files of the writer with a single link.
+//! When the parent chain fails the check, or what is at the path is not a
+//! folder of ours with exactly those rights, the writer writes nothing and
+//! changes nothing: it doesn't move, repair, chmod or chown anything. It
+//! says why once in the log, keeps the reason ([`status`]) and checks
+//! again after [`RETRY_UNAVAILABLE`]. An administrator put it there and
+//! removes it.
+//!
+//! The writer holds the folder open ([`Folder`]). On Linux and macOS every
+//! open, create, rename and delete inside it goes through `openat` and
+//! `renameat` on that handle, and before every batch the writer checks
+//! that the path still names the folder it holds. On Windows the folder is
+//! held without delete sharing, so nobody can rename or replace it, and
+//! inside a folder whose list grants SYSTEM and Administrators only, under
+//! a parent only administrators may write, nobody else can put anything
+//! there: names inside it are used as paths. Files inside must be regular
+//! files of the writer with a single link.
 //!
 //! # The file
 //!
 //! - **Whole lines.** A batch is one `write` to the file opened for
 //!   append, then synced. A write that stops short is ended with a line
 //!   break at once; when that fails too, the next batch starts with one.
-//!   A half line is no JSON and reaches no Wazuh rule; no other line is
-//!   ever joined to it. The file never shrinks: Wazuh's logcollector reads
-//!   a file that got shorter again from its start.
-//! - **What "written" means:** the line was written and synced to the
-//!   disk. Whether Wazuh read it is not known here.
+//!   The file never shrinks: Wazuh's logcollector reads a file that got
+//!   shorter again from its start.
+//! - **What "written" means:** written and synced to the disk. Whether
+//!   Wazuh read it is not known here.
 //! - **Rotation by rename** at [`MAX_BYTES`]: `.1` becomes `.2`, the file
 //!   becomes `.1`, a new file starts. Wazuh 4.14's logcollector reads a
 //!   renamed file to its end through the handle it holds and then opens
-//!   the path again (measured on Linux by the server's encoder); on
-//!   Windows it opens files with FILE_SHARE_DELETE, so the rename works,
-//!   and notices the new file by its file index (`w_fopen_r` and the
-//!   rotation check in Wazuh's source at v4.14.11). Two rotations within
-//!   its check interval would skip the middle file, so a rotation waits
-//!   [`MIN_ROTATE_AGE`] after the last successful one (kept in the folder
-//!   for every writer). A rotation that fails is tried again after
-//!   [`ROTATE_RETRY`]; meanwhile, and until a rotation is allowed, the
-//!   file grows to [`HARD_MAX_BYTES`] and lines beyond that, counted at
-//!   line boundaries, are refused and counted as lost.
+//!   the path again; on Windows it opens files with FILE_SHARE_DELETE, so
+//!   the rename works, and notices the new file by its file index
+//!   (`w_fopen_r` and the rotation check in Wazuh's source at v4.14.11).
+//!   A rotation waits [`MIN_ROTATE_AGE`] after the last successful one
+//!   (kept in the folder for every writer). A failed rotation is tried
+//!   again after [`ROTATE_RETRY`]; meanwhile the file grows to
+//!   [`HARD_MAX_BYTES`], and lines that don't fit whole are refused and
+//!   counted as lost.
 //! - **One writer at a time.** A lock file in the folder is held for a
-//!   batch; a writer waits at most [`LOCK_WAIT`] for it and then counts
-//!   its lines as lost.
+//!   batch; a writer waits at most [`LOCK_WAIT`] for it.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 /// The file is rotated at this size.
@@ -66,6 +73,8 @@ pub const MIN_ROTATE_AGE: Duration = Duration::from_secs(5 * 60);
 pub const ROTATE_RETRY: Duration = Duration::from_secs(60);
 /// The longest a writer waits for another writer's lock.
 pub const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// After the folder was found unusable, the next look.
+pub const RETRY_UNAVAILABLE: Duration = Duration::from_secs(60);
 /// The largest state file read from the folder.
 pub const MAX_STATE: usize = 64 * 1024;
 
@@ -80,15 +89,12 @@ const ROTATED_NAME: &str = "device-audit.rotated";
 pub fn dir() -> PathBuf {
     #[cfg(windows)]
     {
-        let base = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
-        return Path::new(&base).join("NeoDesk Audit");
+        return windows::program_files().join("NeoDesk Audit");
     }
     #[cfg(target_os = "macos")]
     {
         return PathBuf::from("/Library/Logs/NeoDesk Audit");
     }
-    // /var/lib, not /var/log: /var/log can be writable for a group
-    // (root:syslog 0775 on Ubuntu), /var/lib only for root
     #[allow(unreachable_code)]
     PathBuf::from("/var/lib/neodesk-audit")
 }
@@ -110,19 +116,55 @@ impl std::fmt::Display for Full {
 
 impl std::error::Error for Full {}
 
-fn other(msg: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, msg.to_owned())
+/// The folder can't be used: the reason code, such as
+/// `parent_untrusted`, `not_a_folder`, `link`, `wrong_owner`,
+/// `wrong_rights` or `file_not_ours`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "audit file unavailable: {}", self.0)
+    }
 }
 
-/// A random name for something moved aside.
-fn aside_name(name: &str) -> String {
-    format!("{}.untrusted-{}", name, uuid::Uuid::new_v4().simple())
+impl std::error::Error for Unavailable {}
+
+fn unavailable(reason: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, Unavailable(reason.into()))
+}
+
+/// The reason an error names when it is an [`Unavailable`].
+pub fn unavailable_reason(err: &io::Error) -> Option<String> {
+    err.get_ref()
+        .and_then(|e| e.downcast_ref::<Unavailable>())
+        .map(|u| u.0.clone())
+}
+
+/// Why the audit file is unavailable in this process now, for the
+/// service to report; None while it is usable or never was tried.
+pub fn status() -> Option<String> {
+    STATUS.lock().unwrap().clone()
+}
+
+static STATUS: Mutex<Option<String>> = Mutex::new(None);
+
+fn other(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, msg.to_owned())
 }
 
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Mode of a state file: readable by the group (the Wazuh agent's) or
+/// by its owner only (the watcher's key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateMode {
+    Shared,
+    Private,
 }
 
 /// The audit folder, held open. See the module.
@@ -135,30 +177,27 @@ pub struct Folder {
 }
 
 impl Folder {
-    /// Opens the folder at `path`, made by this process with its final
-    /// rights, moving anything else found there aside first.
+    /// Opens the folder at `path` after checking its parent chain, making
+    /// it with its final rights when it is missing. Changes nothing that
+    /// is already there; fails with an [`Unavailable`] reason.
     pub fn open_or_create(path: &Path) -> io::Result<Folder> {
+        Self::open_trusting(path, Path::new("/"))
+    }
+
+    /// The same, with the chain checked only below `base` (tests, where
+    /// the temporary folder isn't root's).
+    pub(crate) fn open_trusting(path: &Path, base: &Path) -> io::Result<Folder> {
         #[cfg(unix)]
-        let inner = unix::Pinned::open_or_create(path)?;
+        let inner = unix::Pinned::open_or_create(path, base)?;
         #[cfg(windows)]
-        let inner = windows::Pinned::open_or_create(path)?;
+        let inner = {
+            let _ = base;
+            windows::Pinned::open_or_create(path)?
+        };
         Ok(Folder {
             path: path.to_owned(),
             inner,
         })
-    }
-
-    /// Opens the folder at `path` only when it exists and is ours; never
-    /// makes one. None when there is none.
-    pub fn open_existing(path: &Path) -> io::Result<Option<Folder>> {
-        #[cfg(unix)]
-        let inner = unix::Pinned::open_existing(path)?;
-        #[cfg(windows)]
-        let inner = windows::Pinned::open_existing(path)?;
-        Ok(inner.map(|inner| Folder {
-            path: path.to_owned(),
-            inner,
-        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -182,10 +221,10 @@ impl Folder {
         self.inner.exists(name)
     }
 
-    /// Reads a small state file: None when there is none, or when the
-    /// name holds anything but a regular file of this process with one
-    /// link (that is moved aside). At most [`MAX_STATE`] bytes; never waits
-    /// on a pipe.
+    /// Reads a small state file: None when there is none. A name that
+    /// holds anything but a regular file of this process with one link is
+    /// an error and left as it is. At most [`MAX_STATE`] bytes; never
+    /// waits on a pipe.
     pub fn read_state(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         if !self.exists(name) {
             return Ok(None);
@@ -205,8 +244,12 @@ impl Folder {
     /// Replaces a small state file: written to a new file made exclusively
     /// under a random name, synced, then renamed over the old one.
     pub fn write_state(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_state_mode(name, bytes, StateMode::Shared)
+    }
+
+    pub fn write_state_mode(&self, name: &str, bytes: &[u8], mode: StateMode) -> io::Result<()> {
         let tmp = format!("{}.tmp-{}", name, uuid::Uuid::new_v4().simple());
-        let mut f = self.inner.create_new(&tmp)?;
+        let mut f = self.inner.create_new(&tmp, mode)?;
         let written = f.write_all(bytes).and_then(|_| f.sync_data());
         drop(f);
         if let Err(err) = written {
@@ -236,6 +279,10 @@ pub struct FileSink {
     min_rotate_age: Duration,
     lock_wait: Duration,
     rotate_retry_at: Option<Instant>,
+    /// Where the parent chain check stops: the root, or a test's folder.
+    trust_base: PathBuf,
+    /// While the folder is unusable: its reason and the next look.
+    unusable: Option<(String, Instant)>,
 }
 
 /// What a batch came to: how many of the lines were written whole, in
@@ -256,7 +303,15 @@ impl FileSink {
             min_rotate_age: MIN_ROTATE_AGE,
             lock_wait: LOCK_WAIT,
             rotate_retry_at: None,
+            trust_base: PathBuf::from("/"),
+            unusable: None,
         }
+    }
+
+    /// Checks the parent chain only below `base`, for tests.
+    pub fn with_trust_base(mut self, base: PathBuf) -> Self {
+        self.trust_base = base;
+        self
     }
 
     /// Other limits, for tests.
@@ -277,22 +332,57 @@ impl FileSink {
         self.dir.join(FILE_NAME)
     }
 
-    /// The folder, held and checked: made when `create` and missing.
+    /// The folder, held and checked: made when `create` and missing; None
+    /// when it is missing and `create` is false. While it is unusable this
+    /// answers the same reason without looking, until the next look is due.
     pub fn folder(&mut self, create: bool) -> io::Result<Option<&Folder>> {
+        if let Some((reason, next)) = &self.unusable {
+            if Instant::now() < *next {
+                return Err(unavailable(reason.clone()));
+            }
+        }
         if let Some(f) = &self.folder {
             if !f.still_ours() {
-                log::warn!("device audit: the folder was replaced; making it anew");
                 self.folder = None;
+                return Err(self.note_unusable("folder_replaced".to_owned()));
             }
         }
         if self.folder.is_none() {
-            self.folder = if create {
-                Some(Folder::open_or_create(&self.dir)?)
-            } else {
-                Folder::open_existing(&self.dir)?
-            };
+            if !create && std::fs::symlink_metadata(&self.dir).is_err() {
+                return Ok(None);
+            }
+            match Folder::open_trusting(&self.dir, &self.trust_base) {
+                Ok(f) => self.folder = Some(f),
+                Err(err) => {
+                    return Err(match unavailable_reason(&err) {
+                        Some(reason) => self.note_unusable(reason),
+                        None => err,
+                    })
+                }
+            }
+        }
+        if self.unusable.take().is_some() || STATUS.lock().unwrap().is_some() {
+            log::info!("device audit: the audit file is usable again");
+            *STATUS.lock().unwrap() = None;
         }
         Ok(self.folder.as_ref())
+    }
+
+    /// Notes the folder unusable: said once in the log per reason, kept
+    /// for [`status`], looked at again after [`RETRY_UNAVAILABLE`].
+    fn note_unusable(&mut self, reason: String) -> io::Error {
+        let mut status = STATUS.lock().unwrap();
+        if status.as_deref() != Some(reason.as_str()) {
+            log::warn!("device audit: audit file unavailable: {} ({})", reason, self.dir.display());
+            *status = Some(reason.clone());
+        }
+        self.unusable = Some((reason.clone(), Instant::now() + RETRY_UNAVAILABLE));
+        unavailable(reason)
+    }
+
+    /// The reason the folder is unusable, while it is.
+    pub fn unusable(&self) -> Option<&str> {
+        self.unusable.as_ref().map(|(r, _)| r.as_str())
     }
 
     /// Runs `f` with the folder's lock held, waiting for it at most the
@@ -431,6 +521,8 @@ impl Locked<'_> {
     }
 }
 
+
+
 fn rotated_name(n: usize) -> String {
     format!("{}.{}", FILE_NAME, n)
 }
@@ -473,7 +565,7 @@ fn last_byte(file: &File, len: u64) -> io::Result<Option<u8>> {
 }
 
 #[cfg(unix)]
-mod unix {
+pub(crate) mod unix {
     use super::*;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -481,6 +573,7 @@ mod unix {
 
     pub const DIR_MODE: u32 = 0o750;
     pub const FILE_MODE: u32 = 0o640;
+    pub const PRIVATE_MODE: u32 = 0o600;
 
     fn cstr(s: &[u8]) -> io::Result<CString> {
         CString::new(s).map_err(|_| other("a name with a NUL"))
@@ -502,6 +595,19 @@ mod unix {
         Ok(st)
     }
 
+    fn lstat(path: &Path) -> io::Result<Option<libc::stat>> {
+        let p = cstr(path.as_os_str().as_bytes())?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::lstat(p.as_ptr(), &mut st) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        Ok(Some(st))
+    }
+
     /// lstat of a name in a folder, without following a link.
     fn stat_at(dir: RawFd, name: &CString) -> io::Result<Option<libc::stat>> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -515,29 +621,84 @@ mod unix {
         Ok(Some(st))
     }
 
+    fn kind(st: &libc::stat) -> u32 {
+        st.st_mode as u32 & libc::S_IFMT as u32
+    }
+
     fn is_dir(st: &libc::stat) -> bool {
-        st.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFDIR as u32
+        kind(st) == libc::S_IFDIR as u32
     }
 
     fn is_file(st: &libc::stat) -> bool {
-        st.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFREG as u32
+        kind(st) == libc::S_IFREG as u32
+    }
+
+    fn is_link(st: &libc::stat) -> bool {
+        kind(st) == libc::S_IFLNK as u32
+    }
+
+    /// Groups whose members count as administrators: root's, the writer's,
+    /// and on macOS `admin` (80), which owns `/Library/Logs`.
+    fn trusted_group(gid: u32) -> bool {
+        gid == 0 || gid == egid() || (cfg!(target_os = "macos") && gid == 80)
+    }
+
+    /// Whether a component of the parent chain is safe: a folder, no
+    /// link, owned by root (or the writer), writable by nobody else.
+    pub fn component_ok(st: &libc::stat) -> Result<(), &'static str> {
+        if is_link(st) {
+            return Err("parent_link");
+        }
+        if !is_dir(st) {
+            return Err("parent_not_a_folder");
+        }
+        if st.st_uid != 0 && st.st_uid != euid() {
+            return Err("parent_owner");
+        }
+        let mode = st.st_mode as u32;
+        if mode & 0o002 != 0 || (mode & 0o020 != 0 && !trusted_group(st.st_gid)) {
+            return Err("parent_writable");
+        }
+        Ok(())
+    }
+
+    /// Checks every component from `base` down to `parent`.
+    fn check_chain(parent: &Path, base: &Path) -> io::Result<()> {
+        let mut chain: Vec<&Path> = parent.ancestors().take_while(|p| p.starts_with(base)).collect();
+        chain.reverse();
+        for p in chain {
+            match lstat(p)? {
+                Some(st) => {
+                    if let Err(reason) = component_ok(&st) {
+                        return Err(unavailable(format!("{}:{}", reason, p.display())));
+                    }
+                }
+                None => return Err(unavailable(format!("parent_missing:{}", p.display()))),
+            }
+        }
+        Ok(())
     }
 
     /// The folder as we make it: ours, our group, exactly 0750.
-    fn folder_ok(st: &libc::stat) -> bool {
-        is_dir(st) && st.st_uid == euid() && st.st_gid == egid() && st.st_mode as u32 & 0o7777 == DIR_MODE
-    }
-
-    /// A file as we make it: regular, ours, one link, exactly 0640.
-    fn file_ok(st: &libc::stat) -> bool {
-        is_file(st) && st.st_uid == euid() && st.st_nlink == 1 && st.st_mode as u32 & 0o7777 == FILE_MODE
-    }
-
-    fn rename_at(dir: RawFd, from: &CString, to: &CString) -> io::Result<()> {
-        if unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
+    fn folder_problem(st: &libc::stat) -> Option<&'static str> {
+        if is_link(st) {
+            Some("link")
+        } else if !is_dir(st) {
+            Some("not_a_folder")
+        } else if st.st_uid != euid() || st.st_gid != egid() {
+            Some("wrong_owner")
+        } else if st.st_mode as u32 & 0o7777 != DIR_MODE {
+            Some("wrong_rights")
+        } else {
+            None
         }
-        Ok(())
+    }
+
+    /// A file as we make it: regular, ours, one link, 0640 (0600 for a
+    /// private state file).
+    fn file_ok(st: &libc::stat) -> bool {
+        let mode = st.st_mode as u32 & 0o7777;
+        is_file(st) && st.st_uid == euid() && st.st_nlink == 1 && (mode == FILE_MODE || mode == PRIVATE_MODE)
     }
 
     fn open_dir_at(dir: RawFd, name: &CString) -> io::Result<OwnedFd> {
@@ -562,110 +723,74 @@ mod unix {
         ino: u64,
     }
 
-    fn parent_and_name(path: &Path) -> io::Result<(OwnedFd, CString)> {
-        let parent = path.parent().ok_or_else(|| other("no parent folder"))?;
-        let name = path.file_name().ok_or_else(|| other("no folder name"))?;
-        let p = cstr(parent.as_os_str().as_bytes())?;
-        let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, cstr(name.as_bytes())?))
-    }
-
     impl Pinned {
-        pub fn open_or_create(path: &Path) -> io::Result<Pinned> {
-            let (parent, name) = parent_and_name(path)?;
-            for _ in 0..3 {
-                let mut made = false;
-                match stat_at(parent.as_raw_fd(), &name)? {
-                    Some(st) if folder_ok(&st) => {}
-                    Some(_) => {
-                        log::warn!("device audit: {} is not a folder we made, moving it aside", path.display());
-                        let aside = cstr(aside_name(&name.to_string_lossy()).as_bytes())?;
-                        rename_at(parent.as_raw_fd(), &name, &aside)?;
-                        continue;
-                    }
-                    None => {
-                        // Made with its mode in the creating call; a umask
-                        // that took bits away fails the check below
-                        let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), DIR_MODE as libc::mode_t) };
-                        if rc != 0 {
-                            let err = io::Error::last_os_error();
-                            if err.kind() != io::ErrorKind::AlreadyExists {
-                                return Err(err);
-                            }
-                            continue;
-                        }
-                        unsafe { libc::fsync(parent.as_raw_fd()) };
-                        made = true;
-                    }
-                }
-                let dir = match open_dir_at(parent.as_raw_fd(), &name) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-                if made {
-                    // Ours from the creating call: the umask may have taken
-                    // mode bits and macOS gives a new folder the parent's
-                    // group, so both are set exactly on the handle we made
-                    unsafe {
-                        libc::fchown(dir.as_raw_fd(), euid(), egid());
-                        libc::fchmod(dir.as_raw_fd(), DIR_MODE as libc::mode_t);
-                    }
-                }
-                let st = fstat(dir.as_raw_fd())?;
-                if !folder_ok(&st) {
-                    // Swapped between the check and the open
-                    continue;
-                }
-                return Ok(Pinned {
-                    parent,
-                    name,
-                    dir,
-                    dev: st.st_dev as u64,
-                    ino: st.st_ino as u64,
-                });
+        pub fn open_or_create(path: &Path, base: &Path) -> io::Result<Pinned> {
+            let parent_path = path.parent().ok_or_else(|| other("no parent folder"))?;
+            let name = cstr(path.file_name().ok_or_else(|| other("no folder name"))?.as_bytes())?;
+            check_chain(parent_path, base)?;
+            let p = cstr(parent_path.as_os_str().as_bytes())?;
+            let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
             }
-            Err(other("the audit folder keeps being replaced"))
-        }
-
-        pub fn open_existing(path: &Path) -> io::Result<Option<Pinned>> {
-            let (parent, name) = parent_and_name(path)?;
-            match stat_at(parent.as_raw_fd(), &name)? {
-                Some(st) if folder_ok(&st) => {}
-                _ => return Ok(None),
+            let parent = unsafe { OwnedFd::from_raw_fd(fd) };
+            if let Err(reason) = component_ok(&fstat(parent.as_raw_fd())?) {
+                return Err(unavailable(format!("{}:{}", reason, parent_path.display())));
             }
-            let dir = open_dir_at(parent.as_raw_fd(), &name)?;
+            let made = match stat_at(parent.as_raw_fd(), &name)? {
+                Some(st) => {
+                    if let Some(problem) = folder_problem(&st) {
+                        return Err(unavailable(problem));
+                    }
+                    false
+                }
+                None => {
+                    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), DIR_MODE as libc::mode_t) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    unsafe { libc::fsync(parent.as_raw_fd()) };
+                    true
+                }
+            };
+            let dir = open_dir_at(parent.as_raw_fd(), &name).map_err(|_| unavailable("not_a_folder"))?;
+            if made {
+                // The folder we just made, in a parent nobody else may
+                // write: the umask may have taken mode bits and macOS gives
+                // a new folder the parent's group, so both are set exactly
+                unsafe {
+                    libc::fchown(dir.as_raw_fd(), euid(), egid());
+                    libc::fchmod(dir.as_raw_fd(), DIR_MODE as libc::mode_t);
+                }
+            }
             let st = fstat(dir.as_raw_fd())?;
-            if !folder_ok(&st) {
-                return Ok(None);
+            if let Some(problem) = folder_problem(&st) {
+                return Err(unavailable(problem));
             }
-            Ok(Some(Pinned {
+            Ok(Pinned {
                 parent,
                 name,
                 dir,
                 dev: st.st_dev as u64,
                 ino: st.st_ino as u64,
-            }))
+            })
         }
 
         pub fn still_ours(&self) -> bool {
             matches!(stat_at(self.parent.as_raw_fd(), &self.name),
-                Ok(Some(st)) if st.st_dev as u64 == self.dev && st.st_ino as u64 == self.ino && folder_ok(&st))
+                Ok(Some(st)) if st.st_dev as u64 == self.dev && st.st_ino as u64 == self.ino && folder_problem(&st).is_none())
         }
 
         pub fn exists(&self, name: &str) -> bool {
             cstr(name.as_bytes()).map_or(false, |n| matches!(stat_at(self.dir.as_raw_fd(), &n), Ok(Some(_))))
         }
 
-        fn open_at(&self, name: &CString, flags: i32) -> io::Result<File> {
+        fn open_at(&self, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
             let fd = unsafe {
                 libc::openat(
                     self.dir.as_raw_fd(),
                     name.as_ptr(),
                     flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                    FILE_MODE as libc::c_uint,
+                    mode as libc::c_uint,
                 )
             };
             if fd < 0 {
@@ -674,82 +799,61 @@ mod unix {
             Ok(unsafe { File::from_raw_fd(fd) })
         }
 
-        fn move_aside(&self, name: &CString) -> io::Result<()> {
-            log::warn!(
-                "device audit: {} in the folder is not a file we made, moving it aside",
-                name.to_string_lossy()
-            );
-            let aside = cstr(aside_name(&name.to_string_lossy()).as_bytes())?;
-            rename_at(self.dir.as_raw_fd(), name, &aside)
-        }
-
-        /// A file made with mode 0640 in the creating call: the umask can
-        /// only take bits away, and a file that lost some is moved aside.
+        /// A file of ours: made here with its mode (set exactly on the new
+        /// handle, the umask may have taken bits), or found as a regular
+        /// file of ours with one link. Anything else is left as it is.
         pub fn open_file(&self, name: &str, append: bool) -> io::Result<File> {
             let n = cstr(name.as_bytes())?;
-            for _ in 0..3 {
-                if let Some(st) = stat_at(self.dir.as_raw_fd(), &n)? {
-                    if !file_ok(&st) {
-                        self.move_aside(&n)?;
-                        continue;
-                    }
+            let flags = libc::O_RDWR | if append { libc::O_APPEND } else { 0 };
+            match self.open_at(&n, flags | libc::O_CREAT | libc::O_EXCL, FILE_MODE) {
+                Ok(file) => {
+                    unsafe { libc::fchmod(file.as_raw_fd(), FILE_MODE as libc::mode_t) };
+                    return Ok(file);
                 }
-                let flags = libc::O_RDWR | libc::O_CREAT | if append { libc::O_APPEND } else { 0 };
-                let file = match self.open_at(&n, flags) {
-                    Ok(f) => f,
-                    Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-                        self.move_aside(&n)?;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                let st = fstat(file.as_raw_fd())?;
-                if !file_ok(&st) {
-                    // Made by us but the umask took bits: set exactly once
-                    if is_file(&st) && st.st_uid == euid() && st.st_nlink == 1 && st.st_mode as u32 & 0o7777 & !FILE_MODE == 0 {
-                        if unsafe { libc::fchmod(file.as_raw_fd(), FILE_MODE as libc::mode_t) } == 0 {
-                            return Ok(file);
-                        }
-                    }
-                    drop(file);
-                    self.move_aside(&n)?;
-                    continue;
-                }
-                return Ok(file);
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
             }
-            Err(other("a file in the audit folder keeps being replaced"))
+            let file = self
+                .open_at(&n, flags, 0)
+                .map_err(|_| unavailable(format!("file_not_ours:{}", name)))?;
+            if !file_ok(&fstat(file.as_raw_fd())?) {
+                return Err(unavailable(format!("file_not_ours:{}", name)));
+            }
+            Ok(file)
         }
 
         pub fn open_read(&self, name: &str) -> io::Result<Option<File>> {
             let n = cstr(name.as_bytes())?;
             match stat_at(self.dir.as_raw_fd(), &n)? {
                 None => return Ok(None),
-                Some(st) if !file_ok(&st) => {
-                    self.move_aside(&n)?;
-                    return Ok(None);
-                }
+                Some(st) if !file_ok(&st) => return Err(unavailable(format!("file_not_ours:{}", name))),
                 Some(_) => {}
             }
-            let file = match self.open_at(&n, libc::O_RDONLY) {
+            let file = match self.open_at(&n, libc::O_RDONLY, 0) {
                 Ok(f) => f,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(err),
             };
             if !file_ok(&fstat(file.as_raw_fd())?) {
-                return Ok(None);
+                return Err(unavailable(format!("file_not_ours:{}", name)));
             }
             Ok(Some(file))
         }
 
-        pub fn create_new(&self, name: &str) -> io::Result<File> {
+        pub fn create_new(&self, name: &str, mode: StateMode) -> io::Result<File> {
             let n = cstr(name.as_bytes())?;
-            let f = self.open_at(&n, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
-            unsafe { libc::fchmod(f.as_raw_fd(), FILE_MODE as libc::mode_t) };
+            let mode = if mode == StateMode::Private { PRIVATE_MODE } else { FILE_MODE };
+            let f = self.open_at(&n, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, mode)?;
+            unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) };
             Ok(f)
         }
 
         pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-            rename_at(self.dir.as_raw_fd(), &cstr(from.as_bytes())?, &cstr(to.as_bytes())?)
+            let (f, t) = (cstr(from.as_bytes())?, cstr(to.as_bytes())?);
+            if unsafe { libc::renameat(self.dir.as_raw_fd(), f.as_ptr(), self.dir.as_raw_fd(), t.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
 
         pub fn remove(&self, name: &str) -> io::Result<()> {
@@ -767,43 +871,58 @@ mod unix {
 }
 
 #[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use super::*;
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use winapi::shared::minwindef::{DWORD, FALSE, LPVOID};
+    use winapi::shared::sddl::{ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SDDL_REVISION_1};
     use winapi::shared::winerror::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
     use winapi::um::accctrl::SE_FILE_OBJECT;
-    use winapi::um::aclapi::GetSecurityInfo;
+    use winapi::um::aclapi::{GetNamedSecurityInfoW, GetSecurityInfo};
+    use winapi::um::combaseapi::CoTaskMemFree;
     use winapi::um::fileapi::{CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, OPEN_EXISTING};
     use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::knownfolders::FOLDERID_ProgramFiles;
     use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
-    use winapi::shared::sddl::{ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SDDL_REVISION_1};
     use winapi::um::securitybaseapi::{EqualSid, GetAce, GetSecurityDescriptorControl};
-    use winapi::um::winbase::{LocalFree, MoveFileExW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    use winapi::um::shlobj::SHGetKnownFolderPath;
+    use winapi::um::winbase::{LocalFree, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
     use winapi::um::winnt::{
-        ACCESS_ALLOWED_ACE, ACCESS_ALLOWED_ACE_TYPE, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OBJECT_INHERIT_ACE,
-        OWNER_SECURITY_INFORMATION, PACL, PSECURITY_DESCRIPTOR, PSID, READ_CONTROL, SE_DACL_PROTECTED,
-        SYNCHRONIZE,
+        ACCESS_ALLOWED_ACE, ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_ALL, GENERIC_WRITE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PACL, PSECURITY_DESCRIPTOR, PSID, PWSTR, READ_CONTROL, SE_DACL_PROTECTED,
+        SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
 
     /// Owner Administrators; a protected list: SYSTEM and Administrators,
     /// full control, inherited by everything made inside.
     const SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINS: &str = "S-1-5-32-544";
+    const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    /// The folder held open without delete sharing: nobody can rename,
-    /// delete or replace it while this handle lives.
-    pub struct Pinned {
-        dir: PathBuf,
-        handle: File,
+    /// The 64-bit Program Files, from its known folder.
+    pub fn program_files() -> PathBuf {
+        let mut p: PWSTR = std::ptr::null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) };
+        let path = if hr >= 0 && !p.is_null() {
+            let len = (0..).take_while(|&i| unsafe { *p.offset(i) } != 0).count();
+            let s = std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(p, len) });
+            Some(PathBuf::from(s))
+        } else {
+            None
+        };
+        unsafe { CoTaskMemFree(p as _) };
+        path.unwrap_or_else(|| PathBuf::from("C:\\Program Files"))
     }
 
     struct LocalSid(PSID);
@@ -829,26 +948,49 @@ mod windows {
         Ok(LocalSid(p))
     }
 
-    fn info(handle: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
-        let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(handle.as_raw_handle() as _, &mut i) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(i)
+    /// Owner, list and control of a security descriptor.
+    struct Security {
+        _sd: LocalSd,
+        owner: PSID,
+        dacl: PACL,
+        control: u16,
     }
 
-    /// Whether the folder behind `handle` is exactly as we make it: a
-    /// folder, no reparse point, owner Administrators (or SYSTEM), a
-    /// protected list of two entries for SYSTEM and Administrators with
-    /// full control, inherited by files and folders, and nothing else.
-    fn folder_ok(handle: &File) -> io::Result<bool> {
-        let i = info(handle)?;
-        if i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 || i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(false);
+    fn security(sd: PSECURITY_DESCRIPTOR, owner: PSID, dacl: PACL) -> io::Result<Security> {
+        let sd = LocalSd(sd);
+        let mut control = 0u16;
+        let mut revision: DWORD = 0;
+        if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) } == 0 {
+            return Err(io::Error::last_os_error());
         }
-        let mut owner: PSID = std::ptr::null_mut();
-        let mut dacl: PACL = std::ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        Ok(Security { _sd: sd, owner, dacl, control })
+    }
+
+    fn security_of_path(path: &Path) -> io::Result<Security> {
+        let w = wide(path.as_os_str());
+        let (mut owner, mut dacl, mut sd): (PSID, PACL, PSECURITY_DESCRIPTOR) =
+            (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                w.as_ptr() as _,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        security(sd, owner, dacl)
+    }
+
+    fn security_of_handle(handle: &File) -> io::Result<Security> {
+        let (mut owner, mut dacl, mut sd): (PSID, PACL, PSECURITY_DESCRIPTOR) =
+            (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
         let rc = unsafe {
             GetSecurityInfo(
                 handle.as_raw_handle() as _,
@@ -864,49 +1006,131 @@ mod windows {
         if rc != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
-        let _sd = LocalSd(sd);
-        let system = sid("S-1-5-18")?;
-        let admins = sid("S-1-5-32-544")?;
-        let owner_ok = unsafe { EqualSid(owner, admins.0) != 0 || EqualSid(owner, system.0) != 0 };
-        let mut control = 0u16;
-        let mut revision: DWORD = 0;
-        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
-            return Err(io::Error::last_os_error());
+        security(sd, owner, dacl)
+    }
+
+    fn is_trusted(s: PSID) -> io::Result<bool> {
+        for t in [SYSTEM, ADMINS, TRUSTED_INSTALLER] {
+            if unsafe { EqualSid(s, sid(t)?.0) } != 0 {
+                return Ok(true);
+            }
         }
-        if !owner_ok || control & SE_DACL_PROTECTED == 0 || dacl.is_null() {
-            return Ok(false);
-        }
+        Ok(false)
+    }
+
+    /// The allowed entries of a list that apply to the object itself: the
+    /// SID and the rights.
+    fn entries(dacl: PACL) -> io::Result<Vec<(PSID, DWORD, u8)>> {
+        let mut out = Vec::new();
         let count = unsafe { (*(dacl as *const ACL)).AceCount };
-        if count != 2 {
-            return Ok(false);
-        }
-        let (mut seen_system, mut seen_admins) = (false, false);
         for n in 0..count as DWORD {
             let mut ace: LPVOID = std::ptr::null_mut();
             if unsafe { GetAce(dacl, n, &mut ace) } == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let ace = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-            if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE
-                || ace.Header.AceFlags != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
-                || ace.Mask != FILE_ALL_ACCESS
-            {
-                return Ok(false);
+            let header = unsafe { &*(ace as *const ACE_HEADER) };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags & INHERIT_ONLY_ACE != 0 {
+                continue;
             }
-            let ace_sid = &ace.SidStart as *const DWORD as PSID;
-            if unsafe { EqualSid(ace_sid, system.0) } != 0 {
-                seen_system = true;
-            } else if unsafe { EqualSid(ace_sid, admins.0) } != 0 {
-                seen_admins = true;
-            } else {
-                return Ok(false);
+            let ace = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+            out.push((&ace.SidStart as *const DWORD as PSID, ace.Mask, header.AceFlags));
+        }
+        Ok(out)
+    }
+
+    /// Whether a component of the parent chain is safe: no reparse point,
+    /// owned by SYSTEM, Administrators or TrustedInstaller, and nobody else
+    /// may replace it, change its rights, or (for the folder's own parent)
+    /// create anything in it.
+    fn check_component(path: &Path, own_parent: bool) -> Result<(), String> {
+        let at = |reason: &str| format!("{}:{}", reason, path.display());
+        let meta = std::fs::symlink_metadata(path).map_err(|_| at("parent_missing"))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(at("parent_link"));
+        }
+        if !meta.is_dir() {
+            return Err(at("parent_not_a_folder"));
+        }
+        let sec = security_of_path(path).map_err(|_| at("parent_unreadable"))?;
+        if !is_trusted(sec.owner).unwrap_or(false) {
+            return Err(at("parent_owner"));
+        }
+        if sec.dacl.is_null() {
+            return Err(at("parent_writable"));
+        }
+        let mut forbidden = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+        if own_parent {
+            forbidden |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | GENERIC_WRITE;
+        }
+        for (s, mask, _) in entries(sec.dacl).map_err(|_| at("parent_unreadable"))? {
+            if mask & forbidden != 0 && !is_trusted(s).unwrap_or(false) {
+                return Err(at("parent_writable"));
             }
         }
-        Ok(seen_system && seen_admins)
+        Ok(())
+    }
+
+    fn check_chain(parent: &Path) -> io::Result<()> {
+        for (n, p) in parent.ancestors().enumerate() {
+            if p.as_os_str().is_empty() {
+                continue;
+            }
+            check_component(p, n == 0).map_err(unavailable)?;
+        }
+        Ok(())
+    }
+
+    fn info(handle: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle() as _, &mut i) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(i)
+    }
+
+    /// What is wrong with the folder behind `handle`, if anything: it must
+    /// be a folder, no reparse point, owned by Administrators (or SYSTEM),
+    /// with a protected list of exactly SYSTEM and Administrators, full
+    /// control, inherited by files and folders.
+    fn folder_problem(handle: &File) -> io::Result<Option<&'static str>> {
+        let i = info(handle)?;
+        if i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(Some("link"));
+        }
+        if i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Ok(Some("not_a_folder"));
+        }
+        let sec = security_of_handle(handle)?;
+        let admins = sid(ADMINS)?;
+        let system = sid(SYSTEM)?;
+        if unsafe { EqualSid(sec.owner, admins.0) == 0 && EqualSid(sec.owner, system.0) == 0 } {
+            return Ok(Some("wrong_owner"));
+        }
+        if sec.control & SE_DACL_PROTECTED == 0 || sec.dacl.is_null() {
+            return Ok(Some("wrong_rights"));
+        }
+        if unsafe { (*(sec.dacl as *const ACL)).AceCount } != 2 {
+            return Ok(Some("wrong_rights"));
+        }
+        let (mut seen_system, mut seen_admins) = (false, false);
+        for (s, mask, flags) in entries(sec.dacl)? {
+            if mask != FILE_ALL_ACCESS || flags != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) {
+                return Ok(Some("wrong_rights"));
+            }
+            if unsafe { EqualSid(s, system.0) } != 0 {
+                seen_system = true;
+            } else if unsafe { EqualSid(s, admins.0) } != 0 {
+                seen_admins = true;
+            }
+        }
+        if !(seen_system && seen_admins) {
+            return Ok(Some("wrong_rights"));
+        }
+        Ok(None)
     }
 
     /// Opens the folder without following a reparse point and without
-    /// delete sharing.
+    /// delete sharing: nobody can rename, delete or replace it while held.
     fn pin(dir: &Path) -> io::Result<File> {
         let w = wide(dir.as_os_str());
         let h = unsafe {
@@ -926,28 +1150,13 @@ mod windows {
         Ok(unsafe { File::from_raw_handle(h as _) })
     }
 
-    fn move_aside(path: &Path) -> io::Result<()> {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let to = path.with_file_name(aside_name(&name));
-        let (from, to) = (wide(path.as_os_str()), wide(to.as_os_str()));
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
     /// Creates the folder with its final security descriptor; false when
-    /// something is at the path already.
+    /// something is at the path already (it is then left as it is).
     fn create(dir: &Path) -> io::Result<bool> {
         let sddl = wide(OsStr::new(SDDL));
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1 as DWORD,
-                &mut sd,
-                std::ptr::null_mut(),
-            )
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1 as DWORD, &mut sd, std::ptr::null_mut())
         } == 0
         {
             return Err(io::Error::last_os_error());
@@ -969,51 +1178,33 @@ mod windows {
         Ok(true)
     }
 
+    /// The folder held open. Names inside it are used as paths (`dir`
+    /// joined with the name): the parent chain is checked, only SYSTEM and
+    /// Administrators may create anything in the folder, and the held
+    /// handle keeps the folder itself from being renamed or replaced, so no
+    /// one else can put a link or another file under those names.
+    pub struct Pinned {
+        dir: PathBuf,
+        handle: File,
+    }
+
     impl Pinned {
         pub fn open_or_create(dir: &Path) -> io::Result<Pinned> {
-            for _ in 0..3 {
-                create(dir)?;
-                match pin(dir) {
-                    Ok(handle) => {
-                        if folder_ok(&handle)? {
-                            return Ok(Pinned {
-                                dir: dir.to_owned(),
-                                handle,
-                            });
-                        }
-                        drop(handle);
-                        log::warn!("device audit: {} is not a folder we made, moving it aside", dir.display());
-                        move_aside(dir)?;
-                    }
-                    Err(_) => {
-                        // A file or a link that doesn't open as a folder
-                        move_aside(dir)?;
-                    }
-                }
+            let parent = dir.parent().ok_or_else(|| other("no parent folder"))?;
+            check_chain(parent)?;
+            create(dir)?;
+            let handle = pin(dir).map_err(|_| unavailable("not_a_folder"))?;
+            if let Some(problem) = folder_problem(&handle)? {
+                return Err(unavailable(problem));
             }
-            Err(other("the audit folder keeps being replaced"))
+            Ok(Pinned {
+                dir: dir.to_owned(),
+                handle,
+            })
         }
 
-        pub fn open_existing(dir: &Path) -> io::Result<Option<Pinned>> {
-            match pin(dir) {
-                Ok(handle) => {
-                    if folder_ok(&handle)? {
-                        Ok(Some(Pinned {
-                            dir: dir.to_owned(),
-                            handle,
-                        }))
-                    } else {
-                        Ok(None)
-                    }
-                }
-                Err(_) => Ok(None),
-            }
-        }
-
-        /// The folder can't be renamed or replaced while it is held; the
-        /// handle is checked again anyway.
         pub fn still_ours(&self) -> bool {
-            folder_ok(&self.handle).unwrap_or(false)
+            matches!(folder_problem(&self.handle), Ok(None))
         }
 
         pub fn exists(&self, name: &str) -> bool {
@@ -1027,34 +1218,22 @@ mod windows {
         /// A plain file with one link and no reparse point.
         fn file_ok(f: &File) -> io::Result<bool> {
             let i = info(f)?;
-            Ok(i.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
-                && i.nNumberOfLinks == 1)
+            Ok(i.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0 && i.nNumberOfLinks == 1)
         }
 
         pub fn open_file(&self, name: &str, append: bool) -> io::Result<File> {
-            for _ in 0..3 {
-                let mut o = std::fs::OpenOptions::new();
-                o.read(true).create(true);
-                if append {
-                    o.append(true);
-                } else {
-                    o.write(true);
-                }
-                let f = match self.open(name, &mut o) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        move_aside(&self.dir.join(name))?;
-                        continue;
-                    }
-                };
-                if !Self::file_ok(&f)? {
-                    drop(f);
-                    move_aside(&self.dir.join(name))?;
-                    continue;
-                }
-                return Ok(f);
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true).create(true);
+            if append {
+                o.append(true);
+            } else {
+                o.write(true);
             }
-            Err(other("a file in the audit folder keeps being replaced"))
+            let f = self.open(name, &mut o).map_err(|_| unavailable(format!("file_not_ours:{}", name)))?;
+            if !Self::file_ok(&f)? {
+                return Err(unavailable(format!("file_not_ours:{}", name)));
+            }
+            Ok(f)
         }
 
         pub fn open_read(&self, name: &str) -> io::Result<Option<File>> {
@@ -1064,14 +1243,14 @@ mod windows {
                 Err(err) => return Err(err),
             };
             if !Self::file_ok(&f)? {
-                drop(f);
-                move_aside(&self.dir.join(name))?;
-                return Ok(None);
+                return Err(unavailable(format!("file_not_ours:{}", name)));
             }
             Ok(Some(f))
         }
 
-        pub fn create_new(&self, name: &str) -> io::Result<File> {
+        /// The folder's list grants SYSTEM and Administrators only, so a
+        /// private state file needs nothing more.
+        pub fn create_new(&self, name: &str, _mode: StateMode) -> io::Result<File> {
             self.open(name, std::fs::OpenOptions::new().write(true).create_new(true))
         }
 
