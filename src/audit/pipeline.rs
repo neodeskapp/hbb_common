@@ -17,12 +17,37 @@ use std::time::{Duration, Instant};
 /// small jobs some more.
 pub const DEFAULT_CAPACITY: usize = 1000;
 
+/// What a delivery came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Delivered {
+    /// Records handled, in order from the first; those after them count as
+    /// lost.
+    pub handled: usize,
+    /// Of the handled ones, how many couldn't be written (a line refused,
+    /// for example).
+    pub lost: u64,
+}
+
+impl Delivered {
+    pub fn all(n: usize) -> Self {
+        Self { handled: n, lost: 0 }
+    }
+}
+
 /// Where the records go: the file (privileged process) or the privileged
 /// process over IPC.
 pub trait Deliver: Send + 'static {
-    /// Delivers records in their order. Returns how many of them were
-    /// delivered; those after that count as dropped. An error drops all.
-    fn deliver(&mut self, records: &[Record]) -> std::io::Result<usize>;
+    /// Delivers records in their order. An error loses all.
+    fn deliver(&mut self, records: &[Record]) -> std::io::Result<Delivered>;
+
+    /// Keeps the count of lost records not yet reported, so a restart
+    /// doesn't lose it. Called when it changes.
+    fn save_lost(&mut self, _pending: u64) {}
+
+    /// The count a previous process kept, taken once at the start.
+    fn load_lost(&mut self) -> u64 {
+        0
+    }
 }
 
 /// The sending side. Cheap to clone; the thread ends when every clone is
@@ -146,6 +171,17 @@ fn arrange(
 
 fn run<D: Deliver>(rx: Receiver<Message>, mut deliver: D, counts: Arc<Counts>, retry_every: Duration) {
     let mut queued: Vec<(Record, u64)> = Vec::with_capacity(BATCH);
+    // Lost before this process started, as a previous one kept it
+    let earlier = deliver.load_lost();
+    if earlier > 0 {
+        counts.lost.fetch_add(earlier, Ordering::SeqCst);
+        // Reported before anything of this process, where the gap is
+        let gap = Record::now(DeviceEvent::Dropped { count: earlier });
+        if deliver.deliver(&[gap]).map_or(false, |d| d.handled == 1) {
+            counts.reported.fetch_add(earlier, Ordering::SeqCst);
+        }
+    }
+    let mut saved = earlier;
     loop {
         let first = match rx.recv_timeout(retry_every) {
             Ok(m) => Some(m),
@@ -178,7 +214,11 @@ fn run<D: Deliver>(rx: Receiver<Message>, mut deliver: D, counts: Arc<Counts>, r
                     Item::Record(r) | Item::Gap(r, _) => r.clone(),
                 })
                 .collect();
-            let delivered = deliver.deliver(&records).unwrap_or(0).min(records.len());
+            let outcome = deliver.deliver(&records).unwrap_or_default();
+            let delivered = outcome.handled.min(records.len());
+            if outcome.lost > 0 {
+                counts.lost.fetch_add(outcome.lost, Ordering::SeqCst);
+            }
             for (n, item) in items.iter().enumerate() {
                 match item {
                     Item::Gap(_, upto) if n < delivered => counts.reported.store(*upto, Ordering::SeqCst),
@@ -191,6 +231,11 @@ fn run<D: Deliver>(rx: Receiver<Message>, mut deliver: D, counts: Arc<Counts>, r
                     }
                 }
             }
+        }
+        let pending = counts.lost.load(Ordering::SeqCst) - counts.reported.load(Ordering::SeqCst);
+        if pending != saved {
+            deliver.save_lost(pending);
+            saved = pending;
         }
         for done in flushes {
             let _ = done.try_send(());
@@ -210,16 +255,25 @@ mod tests {
         got: Arc<Mutex<Vec<Record>>>,
         failing: Arc<std::sync::atomic::AtomicBool>,
         gate: Arc<Mutex<()>>,
+        kept: Arc<Mutex<u64>>,
     }
 
     impl Deliver for Probe {
-        fn deliver(&mut self, records: &[Record]) -> std::io::Result<usize> {
+        fn deliver(&mut self, records: &[Record]) -> std::io::Result<Delivered> {
             let _wait = self.gate.lock().unwrap();
             if self.failing.load(Ordering::SeqCst) {
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "disk full"));
             }
             self.got.lock().unwrap().extend_from_slice(records);
-            Ok(records.len())
+            Ok(Delivered::all(records.len()))
+        }
+
+        fn save_lost(&mut self, pending: u64) {
+            *self.kept.lock().unwrap() = pending;
+        }
+
+        fn load_lost(&mut self) -> u64 {
+            *self.kept.lock().unwrap()
         }
     }
 
@@ -227,7 +281,29 @@ mod tests {
         Record {
             time_ms: n,
             event: DeviceEvent::ServiceStarted,
+            forwarded: false,
         }
+    }
+
+    #[test]
+    fn the_lost_count_outlives_the_process() {
+        let probe = Probe::default();
+        probe.failing.store(true, Ordering::SeqCst);
+        let p = Pipeline::start_with(probe.clone(), 10, Duration::from_millis(50));
+        for n in 1..=3 {
+            assert!(p.submit(rec(n)));
+        }
+        assert!(p.flush(Duration::from_secs(5)));
+        assert_eq!(*probe.kept.lock().unwrap(), 3, "kept for the next process");
+        drop(p);
+        // The next process starts with the kept count and reports it
+        probe.failing.store(false, Ordering::SeqCst);
+        let next = Pipeline::start_with(probe.clone(), 10, Duration::from_millis(50));
+        assert!(next.submit(rec(9)));
+        assert!(next.flush(Duration::from_secs(5)));
+        let got = probe.got.lock().unwrap().clone();
+        assert_eq!(got[0].event, DeviceEvent::Dropped { count: 3 });
+        assert_eq!(*probe.kept.lock().unwrap(), 0);
     }
 
     #[test]
