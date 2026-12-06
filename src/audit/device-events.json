@@ -146,6 +146,7 @@
     "privacy_mode",
     "window_not_open",
     "recording_unavailable",
+    "unsupported_display",
     "other",
     "local_user",
     "server_disconnect",

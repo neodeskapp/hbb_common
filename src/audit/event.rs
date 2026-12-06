@@ -131,6 +131,8 @@ pub enum Refusal {
     WindowNotOpen,
     /// Every session must be recorded and this one can't be.
     RecordingUnavailable,
+    /// The device's display server can't be shared (Linux).
+    UnsupportedDisplay,
     Other,
 }
 
