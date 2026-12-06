@@ -247,8 +247,13 @@ pub fn is_service_ipc_postfix(postfix: &str) -> bool {
     // On Linux Wayland, input injection is implemented via uinput in the root service process.
     // The user `--server` process must be able to connect to these uinput IPC channels, so they
     // must share the same IPC parent directory as `_service`.
-    postfix == "_service" || postfix.starts_with("_uinput_")
+    postfix == "_service" || postfix == SERVICE_AUDIT_POSTFIX || postfix.starts_with("_uinput_")
 }
+
+/// The root service's channel for device audit records from the session
+/// host it started (the client's device_audit.rs): in the same protected
+/// folder as `_service`.
+pub const SERVICE_AUDIT_POSTFIX: &str = "_service_audit";
 
 // Keep Linux/macOS IPC parent directory rules in one place to avoid drift between
 // `ipc_path()` and Unix `ipc_path_for_uid()`.
@@ -2093,6 +2098,14 @@ impl Config {
             k,
         )
         .unwrap_or_default()
+    }
+
+    /// The option as the config file on disk has it now, for a process
+    /// whose copy in memory nobody updates (the Windows service, which its
+    /// server process doesn't sync).
+    pub fn get_option_from_disk(k: &str) -> String {
+        let stored = Config::load_::<Config2>("2");
+        get_or(&OVERWRITE_SETTINGS, &stored.options, &DEFAULT_SETTINGS, k).unwrap_or_default()
     }
 
     pub fn get_bool_option(k: &str) -> bool {

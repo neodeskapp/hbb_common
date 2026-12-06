@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod compress;
 pub mod platform;
 pub mod protos;

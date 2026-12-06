@@ -103,6 +103,9 @@ winapi = { version = "0.3", features = [
     "winbase",
     "winerror",
     "winnt",
+    "shlobj",
+    "knownfolders",
+    "combaseapi",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

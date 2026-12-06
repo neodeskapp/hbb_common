@@ -1337,10 +1337,30 @@ pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut crate::Stream,
 ) -> ResultType<String> {
+    handle_read_jobs_finished(jobs, stream).await.map(|(log, _)| log)
+}
+
+/// A read job that ended in [`handle_read_jobs_finished`]: its id, the
+/// bytes it read, its files and its error, if it had one.
+#[derive(Debug, Clone)]
+pub struct FinishedReadJob {
+    pub id: i32,
+    pub bytes: u64,
+    pub files: usize,
+    pub error: Option<String>,
+}
+
+/// [`handle_read_jobs`], also naming the jobs that ended, for the device
+/// audit file.
+pub async fn handle_read_jobs_finished(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut crate::Stream,
+) -> ResultType<(String, Vec<FinishedReadJob>)> {
     init_jobs(jobs, stream).await?;
 
     let mut job_log = Default::default();
     let mut finished = Vec::new();
+    let mut ended = Vec::new();
     for job in jobs.iter_mut() {
         if job.is_last_job {
             continue;
@@ -1358,6 +1378,12 @@ pub async fn handle_read_jobs(
                 if job.job_completed() {
                     job_log = serialize_transfer_job(job, true, false, "");
                     finished.push(job.id());
+                    ended.push(FinishedReadJob {
+                        id: job.id(),
+                        bytes: job.finished_size(),
+                        files: job.files().len(),
+                        error: job.job_error(),
+                    });
                     match job.job_error() {
                         Some(err) => {
                             job_log = serialize_transfer_job(job, false, false, &err);
@@ -1378,7 +1404,7 @@ pub async fn handle_read_jobs(
     for id in finished {
         let _ = remove_job(id, jobs);
     }
-    Ok(job_log)
+    Ok((job_log, ended))
 }
 
 pub fn remove_all_empty_dir(path: &Path) -> ResultType<()> {
