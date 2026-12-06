@@ -725,6 +725,11 @@ pub(crate) mod unix {
 
     impl Pinned {
         pub fn open_or_create(path: &Path, base: &Path) -> io::Result<Pinned> {
+            // The watcher and the writer open the folder at the same moment
+            // when the switch goes on. One at a time, so neither sees the
+            // other's new folder before its owner and mode are set
+            static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = CREATING.lock().unwrap_or_else(|e| e.into_inner());
             let parent_path = path.parent().ok_or_else(|| other("no parent folder"))?;
             let name = cstr(path.file_name().ok_or_else(|| other("no folder name"))?.as_bytes())?;
             check_chain(parent_path, base)?;
@@ -745,11 +750,18 @@ pub(crate) mod unix {
                     false
                 }
                 None => {
-                    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), DIR_MODE as libc::mode_t) } != 0 {
-                        return Err(io::Error::last_os_error());
+                    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), DIR_MODE as libc::mode_t) } == 0 {
+                        unsafe { libc::fsync(parent.as_raw_fd()) };
+                        true
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(err);
+                        }
+                        // Another process made it meanwhile: checked below
+                        // like any folder found there
+                        false
                     }
-                    unsafe { libc::fsync(parent.as_raw_fd()) };
-                    true
                 }
             };
             let dir = open_dir_at(parent.as_raw_fd(), &name).map_err(|_| unavailable("not_a_folder"))?;

@@ -248,6 +248,30 @@ mod unix_rules {
     }
 
     #[test]
+    fn the_folder_opens_for_everyone_who_makes_it_at_the_same_moment() {
+        let (b, _) = base("at-once");
+        for round in 0..20 {
+            let dir = b.join(format!("audit-{}", round));
+            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let openers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (b, dir, start) = (b.clone(), dir.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        Folder::open_trusting(&dir, &b).map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for o in openers {
+                let opened = o.join().unwrap();
+                assert!(opened.is_ok(), "round {}: {:?}", round, opened);
+            }
+            assert_eq!(mode(&dir), 0o750);
+        }
+        fs::remove_dir_all(&b).unwrap();
+    }
+
+    #[test]
     fn an_untrusted_parent_is_refused_and_nothing_is_made() {
         let (b, dir) = base("untrusted");
         fs::set_permissions(&b, fs::Permissions::from_mode(0o777)).unwrap();
