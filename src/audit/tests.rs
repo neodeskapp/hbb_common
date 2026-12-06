@@ -521,7 +521,7 @@ fn the_secret_sweep_fails_on_a_field_that_could_carry_one() {
 
 #[test]
 fn long_and_hostile_texts_are_cleaned_and_lines_stay_under_the_limit() {
-    let long = "é".repeat(5000) + "\u{0}\n\r\t<x>";
+    let long = "\u{0}a\nb\r\u{1b}[31m\t".to_owned() + &"é".repeat(5000);
     let worst = DeviceEvent::FileTransfer(event::FileTransfer {
         session: Session {
             id: long.clone(),

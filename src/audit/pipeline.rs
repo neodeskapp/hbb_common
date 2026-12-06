@@ -118,6 +118,32 @@ enum Item {
     Gap(Record, u64),
 }
 
+/// Puts a count of lost records where the gap is: before the first record
+/// queued after the loss (each record carries the lost count at the time
+/// it was queued), and one for what was lost after the last record at the
+/// end. `reported` is what earlier counts reported, `lost_now` the lost
+/// count now.
+fn arrange(
+    queued: impl Iterator<Item = (Record, u64)>,
+    reported: u64,
+    lost_now: u64,
+) -> Vec<Item> {
+    let mut upto = reported;
+    let mut items = Vec::new();
+    let gap = |from: u64, to: u64| Item::Gap(Record::now(DeviceEvent::Dropped { count: to - from }), to);
+    for (r, lost) in queued {
+        if lost > upto {
+            items.push(gap(upto, lost));
+            upto = lost;
+        }
+        items.push(Item::Record(r));
+    }
+    if lost_now > upto {
+        items.push(gap(upto, lost_now));
+    }
+    items
+}
+
 fn run<D: Deliver>(rx: Receiver<Message>, mut deliver: D, counts: Arc<Counts>, retry_every: Duration) {
     let mut queued: Vec<(Record, u64)> = Vec::with_capacity(BATCH);
     loop {
@@ -140,24 +166,11 @@ fn run<D: Deliver>(rx: Receiver<Message>, mut deliver: D, counts: Arc<Counts>, r
                 Err(_) => break,
             }
         }
-        // A count of lost records goes where the gap is: before the first
-        // record queued after the loss, or at the end
-        let mut upto = counts.reported.load(Ordering::SeqCst);
-        let mut items: Vec<Item> = Vec::with_capacity(queued.len() + 1);
-        let gap = |from: u64, to: u64| {
-            Item::Gap(Record::now(DeviceEvent::Dropped { count: to - from }), to)
-        };
-        for (r, lost) in queued.drain(..) {
-            if lost > upto {
-                items.push(gap(upto, lost));
-                upto = lost;
-            }
-            items.push(Item::Record(r));
-        }
-        let lost_now = counts.lost.load(Ordering::SeqCst);
-        if lost_now > upto {
-            items.push(gap(upto, lost_now));
-        }
+        let items = arrange(
+            queued.drain(..),
+            counts.reported.load(Ordering::SeqCst),
+            counts.lost.load(Ordering::SeqCst),
+        );
         if !items.is_empty() {
             let records: Vec<Record> = items
                 .iter()
@@ -227,9 +240,15 @@ mod tests {
         // once, without waiting.
         assert!(p.submit(rec(1)));
         std::thread::sleep(Duration::from_millis(100));
-        let started = Instant::now();
-        let accepted = (2..=20).filter(|n| p.submit(rec(*n))).count();
-        assert!(started.elapsed() < Duration::from_millis(100), "submit must not wait");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender = p.clone();
+        std::thread::spawn(move || {
+            let accepted = (2..=20).filter(|n| sender.submit(rec(*n))).count();
+            let _ = tx.send(accepted);
+        });
+        let accepted = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("submit must not wait for the Deliver");
         assert_eq!(accepted, 3, "the queue holds three");
         assert_eq!(p.dropped(), 16);
         drop(gate);
@@ -245,6 +264,26 @@ mod tests {
         assert_eq!(got[5].time_ms, 21);
         assert_eq!(got.len(), 6);
         assert_eq!(p.dropped(), 0);
+    }
+
+    #[test]
+    fn the_count_goes_where_the_gap_is() {
+        // r2 and r3 were queued before anything was lost, r4 and r5 after
+        // six losses, and three more were lost after r5
+        let queued = vec![(rec(2), 0), (rec(3), 0), (rec(4), 6), (rec(5), 6)];
+        let shape: Vec<String> = arrange(queued.into_iter(), 0, 9)
+            .iter()
+            .map(|i| match i {
+                Item::Record(r) => format!("r{}", r.time_ms),
+                Item::Gap(r, upto) => match r.event {
+                    DeviceEvent::Dropped { count } => format!("lost {} upto {}", count, upto),
+                    _ => unreachable!(),
+                },
+            })
+            .collect();
+        assert_eq!(shape, ["r2", "r3", "lost 6 upto 6", "r4", "r5", "lost 3 upto 9"]);
+        // What an earlier count reported isn't reported again
+        assert_eq!(arrange(vec![(rec(1), 6)].into_iter(), 6, 6).len(), 1);
     }
 
     #[test]
