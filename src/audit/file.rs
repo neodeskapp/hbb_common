@@ -546,35 +546,44 @@ mod tests {
     }
 
     #[test]
-    fn two_writers_at_once_leave_only_whole_lines() {
-        let dir = temp_dir("two-writers");
-        fs::create_dir_all(&dir).unwrap();
-        let writers: Vec<_> = (0..4)
-            .map(|w| {
-                let dir = dir.clone();
-                std::thread::spawn(move || {
-                    let mut sink = FileSink::new(dir).with_limits(20_000, 1_000_000, Duration::ZERO);
-                    for n in 0..200 {
-                        sink.append(&[line(w * 1000 + n, 300)]).unwrap();
-                    }
+    fn writers_at_once_rotate_once_and_lose_no_line() {
+        // Eight writers in separate sinks (as the service and its server
+        // process are) reach the limit at the same moment. Exactly one
+        // rotation may happen within the minimum age, every line lands
+        // whole, and none is lost to a second rotation.
+        for trial in 0..20 {
+            let dir = temp_dir("writers");
+            let mut first = FileSink::new(dir.clone());
+            for n in 0..9 {
+                first.append(&[line(n, 100)]).unwrap();
+            }
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let writers: Vec<_> = (0..8)
+                .map(|w| {
+                    let dir = dir.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let mut sink = FileSink::new(dir).with_limits(1000, 100_000, Duration::from_secs(3600));
+                        barrier.wait();
+                        for n in 0..5 {
+                            sink.append(&[line(100 * (w + 1) + n, 100)]).unwrap();
+                        }
+                    })
                 })
-            })
-            .collect();
-        for w in writers {
-            w.join().unwrap();
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            let path = dir.join(FILE_NAME);
+            assert!(!rotated(&path, 2).exists(), "trial {}: rotated twice", trial);
+            let mut all = lines_of(&path);
+            all.extend(lines_of(&rotated(&path, 1)));
+            assert_eq!(all.len(), 9 + 8 * 5, "trial {}", trial);
+            for l in &all {
+                serde_json::from_str::<serde_json::Value>(l).expect("a whole line");
+            }
+            fs::remove_dir_all(&dir).unwrap();
         }
-        let path = dir.join(FILE_NAME);
-        let mut all = Vec::new();
-        for p in [path.clone(), rotated(&path, 1), rotated(&path, 2)] {
-            all.extend(lines_of(&p));
-        }
-        for l in &all {
-            serde_json::from_str::<serde_json::Value>(l).expect("a whole line");
-        }
-        // Rotation dropped the oldest files, but what is kept is whole and
-        // the newest file holds the last lines of every writer
-        assert!(all.len() >= 100);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
