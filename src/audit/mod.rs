@@ -28,12 +28,12 @@ pub mod file;
 pub mod pipeline;
 
 pub use event::{
-    clip, endpoint, line, redact, AccessChange, ApproveMode, AuditSetting, Context, DeviceEvent,
+    clip, endpoint, line, AccessChange, ApproveMode, AuditSetting, Context, DeviceEvent,
     Direction, Elevation, EndReason, FileTransfer, LetIn, LineError, PasswordChange, Peer, Product,
     Record, Refusal, Route, SecondFactor, ServerSetting, Session, SessionKind, Start,
     TransferResult, VerificationMethod, Via, MAX_VALUE,
 };
-pub use file::{FileSink, Folder, Full};
+pub use file::{FileSink, Folder, Full, StateMode, Unavailable};
 pub use pipeline::{Deliver, Delivered, Pipeline};
 
 /// The description of every device event: types, fields with their types
@@ -57,6 +57,8 @@ where
     sink: FileSink,
     context: C,
     switch: S,
+    /// The part of the folder's lost count this process put there.
+    mine: u64,
 }
 
 impl<C, S> FileDeliver<C, S>
@@ -65,7 +67,12 @@ where
     S: Fn() -> bool + Send + 'static,
 {
     pub fn new(sink: FileSink, context: C, switch: S) -> Self {
-        Self { sink, context, switch }
+        Self {
+            sink,
+            context,
+            switch,
+            mine: 0,
+        }
     }
 }
 
@@ -82,13 +89,16 @@ where
     S: Fn() -> bool + Send + 'static,
 {
     fn deliver(&mut self, records: &[Record]) -> std::io::Result<Delivered> {
-        let wanted = (self.switch)();
         // Off with no folder: nothing to do, and no folder is made
-        if !wanted && self.sink.folder(false)?.is_none() {
+        if !(self.switch)() && self.sink.folder(false)?.is_none() {
             return Ok(Delivered::all(records.len()));
         }
         let ctx = (self.context)();
+        let switch = &self.switch;
         self.sink.locked(|w| {
+            // Read under the lock, and the transition is committed with its
+            // line before the lock goes: two writers can't interleave
+            let wanted = switch();
             let recorded = w
                 .folder()
                 .read_state(SWITCH_NAME)?
@@ -148,29 +158,53 @@ where
         })
     }
 
+    /// Keeps this process's unreported count in the folder's lost count,
+    /// read, changed and written under the lock: the folder's count is the
+    /// sum over the writers, and this process changes only its own part.
     fn save_lost(&mut self, pending: u64) {
-        let Ok(Some(folder)) = self.sink.folder(false) else {
+        if !matches!(self.sink.folder(false), Ok(Some(_))) {
             return;
-        };
-        let _ = if pending == 0 {
-            folder.remove_state(LOST_NAME)
-        } else {
-            folder.write_state(LOST_NAME, pending.to_string().as_bytes())
-        };
+        }
+        let mine = self.mine;
+        let saved = self.sink.locked(|w| {
+            let folder = w.folder();
+            let total = read_count(folder).saturating_sub(mine).saturating_add(pending);
+            if total == 0 {
+                folder.remove_state(LOST_NAME)?;
+            } else {
+                folder.write_state(LOST_NAME, total.to_string().as_bytes())?;
+            }
+            Ok(())
+        });
+        if saved.is_ok() {
+            self.mine = pending;
+        }
     }
 
+    /// Takes the folder's lost count, under the lock, once at the start.
     fn load_lost(&mut self) -> u64 {
-        let Ok(Some(folder)) = self.sink.folder(false) else {
+        if !matches!(self.sink.folder(false), Ok(Some(_))) {
             return 0;
-        };
-        folder
-            .read_state(LOST_NAME)
-            .ok()
-            .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| s.trim().parse().ok())
+        }
+        self.sink
+            .locked(|w| {
+                let folder = w.folder();
+                let n = read_count(folder);
+                folder.remove_state(LOST_NAME)?;
+                Ok(n)
+            })
             .unwrap_or(0)
     }
+}
+
+fn read_count(folder: &Folder) -> u64 {
+    folder
+        .read_state(LOST_NAME)
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

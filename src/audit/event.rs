@@ -666,18 +666,17 @@ pub fn clip(s: &str, max: usize) -> &str {
     s
 }
 
-/// A value as a line carries it: credentials taken out ([`redact`]),
-/// trimmed, control characters as spaces (Wazuh drops a line with a raw
-/// NUL and cuts a value at an escaped one), at most [`MAX_VALUE`] bytes
-/// once escaped, cut on a character boundary with an ellipsis. The flag
-/// says whether it was cut.
+/// A value as a line carries it: trimmed, control characters as spaces
+/// (Wazuh drops a line with a raw NUL and cuts a value at an escaped one),
+/// at most [`MAX_VALUE`] bytes once escaped, cut on a character boundary
+/// with an ellipsis. Nothing else is changed: what a peer claims and what
+/// a file is called is written as it is. The flag says whether it was cut.
 fn clean(value: &str) -> (String, bool) {
     let replaced: String = value
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let redacted = redact(replaced.trim());
-    let trimmed = redacted.trim();
+    let trimmed = replaced.trim();
     let whole: usize = trimmed.chars().map(escaped_len).sum();
     if whole <= MAX_VALUE {
         return (trimmed.to_owned(), false);
@@ -687,101 +686,78 @@ fn clean(value: &str) -> (String, bool) {
     (format!("{}{}", kept, ellipsis), true)
 }
 
-/// Query parameters whose values are credentials.
-const SECRET_PARAMS: &[&str] = &[
-    "token", "access_token", "id_token", "refresh_token", "key", "apikey", "api_key", "secret",
-    "client_secret", "password", "passwd", "pass", "pwd", "auth", "authorization", "code", "sig",
-    "signature", "session", "sessionid", "otp", "pin",
-];
+/// The schemes a server address may carry.
+const SCHEMES: &[&str] = &["http", "https", "ws", "wss"];
 
-/// Takes credentials out of a text: the user and password of a URL
-/// (`scheme://user:pass@host` keeps `scheme://host`) and the values of
-/// query parameters named like credentials (`?token=…` becomes
-/// `?token=redacted`). Every text field of a line goes through it.
-pub fn redact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    // User information after a scheme
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        let end = tail
-            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
-            .unwrap_or(tail.len());
-        let authority = &tail[..end];
-        match authority.rfind('@') {
-            Some(i) => out.push_str(&authority[i + 1..]),
-            None => out.push_str(authority),
-        }
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    // Credential-named parameters, wherever a `?`, `&` or `;` starts one
-    redact_params(&out)
+/// A DNS name: labels of letters, digits and hyphens, 1 to 63 bytes, not
+/// starting or ending with a hyphen, at most 253 bytes in all.
+fn dns_name(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
-/// The parameter part of [`redact`], over characters.
-fn redact_params(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let c = text[i..].chars().next().unwrap();
-        out.push(c);
-        let next = i + c.len_utf8();
-        if matches!(c, '?' | '&' | ';') && next < text.len() {
-            let tail = &text[next..];
-            let name_end = tail
-                .find(|c: char| c == '=' || c == '&' || c == '#' || c.is_whitespace())
-                .unwrap_or(tail.len());
-            let name = &tail[..name_end];
-            if tail[name_end..].starts_with('=') && SECRET_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name)) {
-                out.push_str(name);
-                out.push_str("=redacted");
-                let value = &tail[name_end + 1..];
-                let value_end = value
-                    .find(|c: char| c == '&' || c == '#' || c == ';' || c.is_whitespace())
-                    .unwrap_or(value.len());
-                i = next + name_end + 1 + value_end;
-                continue;
-            }
-        }
-        i = next;
-    }
-    out
-}
-
-/// A server as a line names it: `host[:port]`, or `scheme://host[:port]`
-/// for an address with a scheme. No user, password, path or query. None
-/// for a value that isn't such an address (it is then left out).
+/// A server as a line names it: a DNS name or an IP address (IPv6 in
+/// brackets) with an optional port, and an optional scheme from
+/// [`SCHEMES`]; a trailing `/` after an address with a scheme is dropped.
+/// Anything else (user info, a path, a query, `%`, `=`, spaces) is None,
+/// and the line then has no value for it.
 pub fn endpoint(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.len() > 300 {
         return None;
     }
-    let with_scheme = raw.contains("://");
-    let parsed = url::Url::parse(&if with_scheme { raw.to_owned() } else { format!("x://{}", raw) }).ok()?;
-    if !with_scheme && (parsed.path() != "" && parsed.path() != "/" || parsed.query().is_some()) {
-        return None;
-    }
-    if !with_scheme && (!parsed.username().is_empty() || parsed.password().is_some()) {
-        return None;
-    }
-    if with_scheme && !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    if host.is_empty() {
-        return None;
-    }
-    let host = match parsed.host()? {
-        url::Host::Ipv6(_) => host.to_owned(),
-        _ => host.to_owned(),
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if !SCHEMES.contains(&scheme.as_str()) {
+                return None;
+            }
+            (Some(scheme), rest.strip_suffix('/').unwrap_or(rest))
+        }
+        None => (None, raw),
     };
-    let port = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
-    Some(if with_scheme {
-        format!("{}://{}{}", parsed.scheme(), host, port)
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        let (addr, after) = inner.split_once(']')?;
+        addr.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':')?),
+        };
+        (format!("[{}]", addr.to_ascii_lowercase()), port)
     } else {
-        format!("{}{}", host, port)
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        if host.parse::<std::net::Ipv4Addr>().is_err() && !dns_name(host) {
+            return None;
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        None => String::new(),
+        Some(p) => {
+            if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n: u32 = p.parse().ok()?;
+            if n == 0 || n > 65535 {
+                return None;
+            }
+            format!(":{}", n)
+        }
+    };
+    Some(match scheme {
+        Some(scheme) => format!("{}://{}{}", scheme, host, port),
+        None => format!("{}{}", host, port),
     })
 }
 

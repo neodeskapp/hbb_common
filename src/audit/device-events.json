@@ -182,19 +182,19 @@
   {
    "path": "neodesk.server.url",
    "type": "string",
-   "description": "The NeoDesk console (API server) the device is set to, as scheme://host[:port]; left out when the setting isn't such an address."
+   "description": "The NeoDesk console (API server) the device is set to: a DNS name or an IP address (IPv6 in brackets) with an optional port, after http://, https://, ws:// or wss://. Left out when the setting is anything else."
   },
   {
    "path": "neodesk.server.rendezvous",
    "type": "string",
    "new": true,
-   "description": "The ID server the device is set to, as host[:port]; left out when the setting isn't such an address."
+   "description": "The ID server the device is set to: a DNS name or an IP address (IPv6 in brackets) with an optional port. Left out when the setting is anything else."
   },
   {
    "path": "neodesk.server.relay",
    "type": "string",
    "new": true,
-   "description": "The relay server the device is set to, as host[:port]; left out when the setting isn't such an address."
+   "description": "The relay server the device is set to: a DNS name or an IP address (IPv6 in brackets) with an optional port. Left out when the setting is anything else."
   },
   {
    "path": "neodesk.device.id",
@@ -261,12 +261,12 @@
   {
    "path": "neodesk.session.from_id",
    "type": "string",
-   "description": "The NeoDesk ID the caller claims for itself; nobody checked it."
+   "description": "The NeoDesk ID the caller claims for itself, as it sent it; nobody checked it."
   },
   {
    "path": "neodesk.session.from_name",
    "type": "string",
-   "description": "The name the caller claims for itself; nobody checked it."
+   "description": "The name the caller claims for itself, as it sent it; nobody checked it."
   },
   {
    "path": "neodesk.session.from_ip",
@@ -288,13 +288,13 @@
    "path": "neodesk.session.rendezvous_server",
    "type": "string",
    "new": true,
-   "description": "The ID server that brought the request, as host[:port]; absent for a direct session."
+   "description": "The ID server that brought the request: a DNS name or an IP address (IPv6 in brackets) with an optional port; absent for a direct session or a value that isn't such an address."
   },
   {
    "path": "neodesk.session.relay_server",
    "type": "string",
    "new": true,
-   "description": "The relay server of a relayed session, as host[:port]."
+   "description": "The relay server of a relayed session: a DNS name or an IP address (IPv6 in brackets) with an optional port."
   },
   {
    "path": "neodesk.session.control",
@@ -376,22 +376,22 @@
   {
    "path": "neodesk.file.count",
    "type": "number",
-   "description": "Files that moved in the job."
+   "description": "Files this device read or wrote in the job."
   },
   {
    "path": "neodesk.file.size",
    "type": "number",
-   "description": "Bytes that moved in the job, when known."
+   "description": "Bytes this device read or wrote in the job."
   },
   {
    "path": "neodesk.file.path",
    "type": "string",
-   "description": "Folder or file of the transfer; only with the file-names switch on."
+   "description": "Folder or file of the transfer as named; only with the file-names switch on."
   },
   {
    "path": "neodesk.file.name",
    "type": "string",
-   "description": "Name of the largest file; only with the file-names switch on."
+   "description": "Name of the largest file as named; only with the file-names switch on."
   },
   {
    "path": "neodesk.change.setting",
@@ -424,7 +424,7 @@
    "path": "neodesk.change.old",
    "type": "string",
    "new": true,
-   "description": "The value before, parsed: host[:port] or scheme://host[:port] for a server, the mode's name for an access setting, on or off for a switch. Never written for the permanent password, and left out when the setting doesn't parse."
+   "description": "The value before: for a server a host with optional port and scheme as in neodesk.server.url, the mode's name for an access setting, on or off for a switch. Never written for the permanent password, and left out when the value isn't one of these."
   },
   {
    "path": "neodesk.change.new",

@@ -209,6 +209,24 @@ pub(crate) fn samples() -> Vec<DeviceEvent> {
 const TIME: i64 = 1_796_465_700_123; // 2026-12-05T10:15:00.123Z
 const ID: &str = "0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f";
 
+/// A sink in a fresh test folder whose base counts as trusted, and the
+/// audit folder's path.
+fn test_sink(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = file::tests_dir(name);
+    std::fs::create_dir_all(&base).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let dir = base.join("audit");
+    (base, dir)
+}
+
+fn sink_at(base: &std::path::Path, dir: &std::path::Path) -> FileSink {
+    FileSink::new(dir.to_owned()).with_trust_base(base.to_owned())
+}
+
 fn record(event: &DeviceEvent) -> Record {
     Record {
         time_ms: TIME,
@@ -247,7 +265,6 @@ struct FieldDesc {
     kind: String,
     values: Vec<String>,
     time: bool,
-    ids: bool,
 }
 
 struct Description {
@@ -268,10 +285,9 @@ fn description() -> Description {
             .map(|a| a.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
             .unwrap_or_default();
         let time = f["time"].as_bool().unwrap_or(false);
-        let ids = f["id"].as_bool().unwrap_or(false);
         assert!(
             fields
-                .insert(path.clone(), FieldDesc { kind, values, time, ids })
+                .insert(path.clone(), FieldDesc { kind, values, time })
                 .is_none(),
             "{} twice",
             path
@@ -520,16 +536,18 @@ fn settings_are_written_as_parsed_values() {
     assert_eq!(endpoint("desk.example.com").as_deref(), Some("desk.example.com"));
     assert_eq!(endpoint("desk.example.com:21116").as_deref(), Some("desk.example.com:21116"));
     assert_eq!(endpoint("https://desk.example.com/").as_deref(), Some("https://desk.example.com"));
-    assert_eq!(
-        endpoint("https://alice:hunter2@desk.example.com:8443/console?token=abc").as_deref(),
-        Some("https://desk.example.com:8443")
-    );
+    assert_eq!(endpoint("https://alice:hunter2@desk.example.com:8443/console?token=abc"), None);
     assert_eq!(endpoint("[2001:db8::1]:21116").as_deref(), Some("[2001:db8::1]:21116"));
     assert_eq!(endpoint("10.0.0.5").as_deref(), Some("10.0.0.5"));
     assert_eq!(endpoint("alice:pw@desk.example.com"), None);
     assert_eq!(endpoint("desk.example.com/path"), None);
     assert_eq!(endpoint("file:///etc/passwd"), None);
     assert_eq!(endpoint("not an address at all"), None);
+    assert_eq!(endpoint("token=abc"), None);
+    assert_eq!(endpoint("https://desk.example.com%2F%3Ftoken%3Dx"), None);
+    assert_eq!(endpoint("-bad-.example.com"), None);
+    assert_eq!(endpoint("desk.example.com:99999"), None);
+    assert_eq!(endpoint("HTTPS://Desk.Example.com/").as_deref(), Some("https://desk.example.com"));
     // A server change keeps no credentials; one that doesn't parse says it
     // changed, without values
     let l = leaves(&canonical(
@@ -540,7 +558,8 @@ fn settings_are_written_as_parsed_values() {
         },
         true,
     ));
-    assert_eq!(l["neodesk.change.new"], "https://evil.example.net");
+    assert_eq!(l["neodesk.change.action"], "changed");
+    assert!(!l.contains_key("neodesk.change.new"), "a server value with credentials is not written");
     let l = leaves(&canonical(&samples_of("server_changed")[2], true));
     assert_eq!(l["neodesk.change.action"], "changed");
     assert!(!l.contains_key("neodesk.change.old") && !l.contains_key("neodesk.change.new"));
@@ -563,111 +582,132 @@ fn secret_name(path: &str) -> bool {
     .any(|w| p.split(|c| c == '.' || c == '_').any(|part| part == *w))
 }
 
-/// Free text that looks like a secret: a long run of hex or base64.
-fn secret_value(s: &str) -> bool {
-    let mut run = 0;
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' {
-            run += 1;
-            if run >= 40 {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
+/// The fields that name a server: they carry only a host, a port and a
+/// scheme.
+fn server_field(path: &str, leaves: &BTreeMap<String, J>) -> bool {
+    matches!(
+        path,
+        "neodesk.server.url"
+            | "neodesk.server.rendezvous"
+            | "neodesk.server.relay"
+            | "neodesk.session.rendezvous_server"
+            | "neodesk.session.relay_server"
+    ) || ((path == "neodesk.change.old" || path == "neodesk.change.new")
+        && leaves
+            .get("neodesk.change.setting")
+            .and_then(J::as_str)
+            .map_or(false, |s| s.ends_with("_server")))
 }
 
-/// A text with credentials in it the way they turn up in real settings
-/// and paths.
-const HOSTILE: &str = "Ana https://alice:SECRET1@h.example.com/p?token=SECRET2&x=1 C:\\a\\b?key=SECRET3;pin=SECRET4";
+/// What may be in a server field: no user info, path, query, `=` or `%`.
+fn server_value_ok(v: &str) -> bool {
+    let rest = v.split_once("://").map_or(v, |(_, r)| r);
+    !rest.contains(['@', '/', '?', '=', '%', '#', ' ', '\\']) && v.len() <= 300
+}
 
-/// `e` with every text field it has set to HOSTILE: each string of its
-/// serde form is replaced, and kept where the event still reads back (an
-/// enum value doesn't).
-fn hostile(e: &DeviceEvent) -> DeviceEvent {
-    fn walk(v: &mut J, root: &J) -> Vec<Vec<String>> {
-        let _ = root;
-        let mut paths = Vec::new();
-        fn collect(v: &J, at: Vec<String>, out: &mut Vec<Vec<String>>) {
-            match v {
-                J::String(_) => out.push(at),
-                J::Object(m) => {
-                    for (k, v) in m {
-                        let mut p = at.clone();
-                        p.push(k.clone());
-                        collect(v, p, out);
-                    }
-                }
-                _ => {}
-            }
+/// Server values the way credentials end up in settings.
+fn hostile_servers() -> Vec<String> {
+    vec![
+        "https://alice:SECRET@desk.example.com".into(),
+        "alice:SECRET@desk.example.com:21116".into(),
+        "https://desk.example.com/path?token=SECRET".into(),
+        "desk.example.com/?token=SECRET".into(),
+        "token=SECRET".into(),
+        "https://desk.example.com%2F%3Ftoken%3DSECRET".into(),
+        "desk%40example.com".into(),
+        "https://desk.example.com:443#SECRET".into(),
+        format!("https://{}.example.com", "a".repeat(5000)),
+        format!("{}:21116", "SECRET-".repeat(100)),
+        "[::1]:21116/SECRET".into(),
+        "https://[::1]@SECRET".into(),
+    ]
+}
+
+/// `e` with every server value it carries (in a session's servers and in
+/// a server change) set to `v`.
+fn with_server(e: &DeviceEvent, v: &str) -> DeviceEvent {
+    let mut e = e.clone();
+    let set = |s: &mut Session| {
+        s.via.rendezvous = v.to_owned();
+        s.via.relay = v.to_owned();
+    };
+    match &mut e {
+        DeviceEvent::SessionStarted(st) => set(&mut st.session),
+        DeviceEvent::SessionEnded { session, .. }
+        | DeviceEvent::SessionRefused { session, .. }
+        | DeviceEvent::TerminalOpened { session, .. }
+        | DeviceEvent::TerminalClosed { session, .. }
+        | DeviceEvent::Elevation { session, .. } => set(session),
+        DeviceEvent::FileTransfer(t) => set(&mut t.session),
+        DeviceEvent::ServerChanged { old, new, .. } => {
+            *old = v.to_owned();
+            *new = v.to_owned();
         }
-        collect(v, Vec::new(), &mut paths);
-        paths
+        _ => {}
     }
-    let mut v = serde_json::to_value(e).unwrap();
-    let paths = walk(&mut v.clone(), &v);
-    for p in paths {
-        let mut trial = v.clone();
-        let mut at = &mut trial;
-        for k in &p {
-            at = at.get_mut(k).unwrap();
-        }
-        *at = J::String(HOSTILE.to_owned());
-        if serde_json::from_value::<DeviceEvent>(trial.clone()).is_ok() {
-            v = trial;
-        }
-    }
-    serde_json::from_value(v).unwrap()
+    e
 }
 
 #[test]
-fn no_line_carries_a_secret() {
+fn no_server_field_can_carry_a_secret() {
     let d = description();
-    let mut c = ctx(true);
-    c.device_id = HOSTILE.to_owned();
-    c.host_name = HOSTILE.to_owned();
-    c.version = HOSTILE.to_owned();
-    c.rendezvous = "alice:SECRET5@desk.example.com".to_owned();
-    c.relay = "desk.example.com/?token=SECRET6".to_owned();
-    c.api = "https://alice:SECRET7@desk.example.com/x?token=SECRET8".to_owned();
-    let mut hostile_fields = 0;
-    for e in samples() {
-        let h = hostile(&e);
-        hostile_fields += serde_json::to_string(&h).unwrap().matches("SECRET1").count();
-        let l = line(&record(&h), &c, ID).unwrap();
-        for n in 1..=8 {
-            assert!(!l.contains(&format!("SECRET{}", n)), "SECRET{} in {}", n, l);
-        }
-        for (path, value) in leaves(&l) {
-            assert!(!secret_name(&path), "{} could carry a secret: {}", path, l);
-            let f = &d.fields[&path];
-            if let Some(s) = value.as_str() {
-                if f.values.is_empty() && !f.ids {
-                    assert!(!secret_value(s), "{} = {:?} looks like a secret", path, s);
+    let mut server_fields = BTreeSet::new();
+    for v in hostile_servers() {
+        let mut c = ctx(true);
+        c.api = v.clone();
+        c.rendezvous = v.clone();
+        c.relay = v.clone();
+        for e in samples() {
+            let l = line(&record(&with_server(&e, &v)), &c, ID).unwrap();
+            assert!(!l.contains("SECRET"), "{} reached {}", v, l);
+            let leaves = leaves(&l);
+            for (path, value) in &leaves {
+                assert!(!secret_name(path), "{} could carry a secret", path);
+                if server_field(path, &leaves) {
+                    server_fields.insert(path.clone());
+                    assert!(server_value_ok(value.as_str().unwrap()), "{} = {}", path, value);
                 }
             }
         }
     }
-    // The sweep reached the free text of the events, not only the context
-    assert!(hostile_fields >= 40, "{}", hostile_fields);
+    // A server that parses is still written, so the sweep saw the fields
+    for e in samples() {
+        let l = line(&record(&with_server(&e, "desk.example.com:21116")), &ctx(true), ID).unwrap();
+        let leaves = leaves(&l);
+        for (path, value) in &leaves {
+            if server_field(path, &leaves) {
+                server_fields.insert(path.clone());
+                assert!(server_value_ok(value.as_str().unwrap()));
+            }
+        }
+    }
+    assert!(server_fields.len() >= 7, "{:?}", server_fields);
     for path in d.fields.keys() {
         assert!(!secret_name(path), "{} in device-events.json", path);
     }
 }
 
 #[test]
-fn the_secret_sweep_fails_on_a_field_that_could_carry_one() {
-    for path in ["neodesk.session.password", "neodesk.session.otp", "neodesk.device.key", "neodesk.file.content"] {
-        assert!(secret_name(path), "{}", path);
-    }
+fn the_sweep_fails_on_a_server_value_that_isnt_one() {
+    assert!(secret_name("neodesk.session.password"));
     assert!(!secret_name("neodesk.session.auth"));
-    assert!(secret_value("c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA=="));
-    assert!(!secret_value("Ana's laptop"));
-    assert_eq!(redact("https://a:b@h.example.com/p?token=x&y=1"), "https://h.example.com/p?token=redacted&y=1");
-    assert_eq!(redact("C:\\dir\\f.txt?Key=abc;pin=1"), "C:\\dir\\f.txt?Key=redacted;pin=redacted");
-    assert_eq!(redact("Ana's laptop ü"), "Ana's laptop ü");
+    assert!(server_value_ok("https://desk.example.com:443"));
+    assert!(server_value_ok("[2001:db8::1]:21116"));
+    for bad in ["https://a:b@h", "h/x", "h?t=1", "h%40x", "x=y"] {
+        assert!(!server_value_ok(bad), "{}", bad);
+    }
+}
+
+#[test]
+fn claimed_names_and_file_names_are_written_as_they_are() {
+    let mut e = samples_of("file_transfer")[0].clone();
+    if let DeviceEvent::FileTransfer(t) = &mut e {
+        t.session.peer.name = "Ana ?key=x https://u:p@h".into();
+        t.largest = "report?key=1.pdf".into();
+    }
+    let l = leaves(&canonical(&e, true));
+    assert_eq!(l["neodesk.session.from_name"], "Ana ?key=x https://u:p@h");
+    assert_eq!(l["neodesk.file.name"], "report?key=1.pdf");
 }
 
 #[test]
@@ -777,10 +817,10 @@ fn switch_line(dir: &std::path::Path, n: usize) -> String {
 #[test]
 fn the_writer_orders_the_switch_on_first_and_off_last() {
     use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-    let dir = file::tests_dir("switch");
+    let (base, dir) = test_sink("switch");
     let on = Arc::new(AtomicBool::new(false));
     let s = on.clone();
-    let mut w = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), move || s.load(Ordering::SeqCst));
+    let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), move || s.load(Ordering::SeqCst));
     // Off: nothing written, no folder made
     let d = w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
     assert_eq!(d.handled, 1);
@@ -796,7 +836,7 @@ fn the_writer_orders_the_switch_on_first_and_off_last() {
     w.deliver(&[record(&samples_of("session_ended")[0])]).unwrap();
     // Late events, a count of lost ones, another process: nothing follows
     w.deliver(&[record(&DeviceEvent::Dropped { count: 3 }), record(&DeviceEvent::ServiceStopped)]).unwrap();
-    let mut other = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || false);
+    let mut other = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || false);
     other.deliver(&[record(&DeviceEvent::ServiceStopped)]).unwrap();
     let t = types_in(&dir);
     assert_eq!(t.last().unwrap(), "client.audit_changed");
@@ -807,16 +847,16 @@ fn the_writer_orders_the_switch_on_first_and_off_last() {
     w.deliver(&[record(&DeviceEvent::AuditChanged { setting: AuditSetting::AuditFile, on: true })]).unwrap();
     assert_eq!(types_in(&dir).len(), 6);
     assert_eq!(switch_line(&dir, 5), "on");
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn the_writer_keeps_the_lost_count_in_the_folder() {
-    let dir = file::tests_dir("lost");
-    let mut w = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || true);
+    let (base, dir) = test_sink("lost");
+    let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
     w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
     w.save_lost(7);
-    let mut next = FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || true);
+    let mut next = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
     assert_eq!(next.load_lost(), 7);
     next.save_lost(0);
     assert_eq!(next.load_lost(), 0);
@@ -828,13 +868,47 @@ fn the_writer_keeps_the_lost_count_in_the_folder() {
     let d = w.deliver(&[record(&bad), record(&DeviceEvent::ServiceStopped)]).unwrap();
     assert_eq!((d.handled, d.lost), (2, 1));
     assert_eq!(types_in(&dir).last().unwrap(), "client.service.stopped");
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn the_writer_reads_the_switch_under_its_lock() {
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+    let (base, dir) = test_sink("switch-lock");
+    let mut first = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    first.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    // Another writer switched the file off meanwhile; this process's first
+    // look still says on, every later look off
+    let mut other = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || false);
+    other.deliver(&[record(&DeviceEvent::ServiceStopped)]).unwrap();
+    let looks = Arc::new(AtomicUsize::new(0));
+    let l = looks.clone();
+    let mut late = FileDeliver::new(sink_at(&base, &dir), || ctx(false), move || l.fetch_add(1, Ordering::SeqCst) == 0);
+    late.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    let t = types_in(&dir);
+    assert_eq!(switch_line(&dir, t.len() - 1), "off", "a stale look turned the file on again: {:?}", t);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn the_lost_count_is_the_sum_over_the_writers() {
+    let (base, dir) = test_sink("lost-sum");
+    let mut a = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    a.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    let mut b = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    a.save_lost(3);
+    b.save_lost(2);
+    a.save_lost(0);
+    let mut next = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    assert_eq!(next.load_lost(), 2, "b's part stays when a reports its own");
+    assert_eq!(next.load_lost(), 0, "taken once");
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
 fn the_pipeline_writes_to_the_file() {
-    let dir = file::tests_dir("pipeline");
-    let p = Pipeline::start(FileDeliver::new(FileSink::new(dir.clone()), || ctx(false), || true), 100);
+    let (base, dir) = test_sink("pipeline");
+    let p = Pipeline::start(FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true), 100);
     for e in samples() {
         if matches!(e, DeviceEvent::AuditChanged { setting: AuditSetting::AuditFile, .. }) {
             continue;
@@ -848,7 +922,7 @@ fn the_pipeline_writes_to_the_file() {
         check_line(&d, l).unwrap();
     }
     assert_eq!(types_in(&dir)[0], "client.audit_changed");
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
 /// Writes the samples of device-events.json: run with
