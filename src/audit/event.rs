@@ -386,6 +386,14 @@ pub enum DeviceEvent {
     },
     ServiceStarted,
     ServiceStopped,
+    /// An administrator of the device released what the device's IT had
+    /// put in force (the response actions' block of new sessions and
+    /// isolation), with `neodesk --release-response`, a change of the
+    /// servers or an import of a configuration.
+    ResponseReleased {
+        block: bool,
+        isolation: bool,
+    },
     /// Events the device couldn't write since the last line: a full queue,
     /// a full or failing disk.
     Dropped {
@@ -448,6 +456,13 @@ impl DeviceEvent {
             AuditChanged { .. } => ("client.audit_changed", "device", "warning", "success", "Device audit switch changed"),
             ServiceStarted => ("client.service.started", "device", "info", "success", "NeoDesk service started"),
             ServiceStopped => ("client.service.stopped", "device", "info", "success", "NeoDesk service stopped"),
+            ResponseReleased { .. } => (
+                "client.response.released",
+                "device",
+                "warning",
+                "success",
+                "Block or isolation released on the device by an administrator",
+            ),
             Dropped { .. } => ("client.audit.dropped", "device", "warning", "failure", "Device audit events were lost"),
         }
     }
@@ -916,6 +931,16 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> Result<String, Li
             b.text(CHANGE, "new", if *on { "on" } else { "off" });
         }
         ServiceStarted | ServiceStopped => {}
+        ResponseReleased { block, isolation } => {
+            b.text(CHANGE, "setting", "response_state");
+            b.text(CHANGE, "action", "removed");
+            let parts: Vec<&str> = [(*block, "block_sessions"), (*isolation, "isolation")]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, name)| *name)
+                .collect();
+            b.text(CHANGE, "old", &parts.join(" "));
+        }
         Dropped { count } => {
             b.number(EVENT, "lost", *count);
         }

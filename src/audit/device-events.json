@@ -32,6 +32,7 @@
     "client.audit_changed",
     "client.elevation",
     "client.file_transfer",
+    "client.response.released",
     "client.server_changed",
     "client.service.started",
     "client.service.stopped",
@@ -57,10 +58,11 @@
    "path": "neodesk.event.action",
    "type": "string",
    "values": [
-    "client_audit_dropped",
     "client_audit_changed",
+    "client_audit_dropped",
     "client_elevation",
     "client_file_transfer",
+    "client_response_released",
     "client_server_changed",
     "client_service_started",
     "client_service_stopped",
@@ -404,7 +406,8 @@
     "relay_server",
     "api_server",
     "audit_file",
-    "audit_file_names"
+    "audit_file_names",
+    "response_state"
    ],
    "new": true,
    "description": "The setting that changed."
@@ -424,7 +427,7 @@
    "path": "neodesk.change.old",
    "type": "string",
    "new": true,
-   "description": "The value before: for a server a host with optional port and scheme as in neodesk.server.url, the mode's name for an access setting, on or off for a switch. Never written for the permanent password, and left out when the value isn't one of these."
+   "description": "The value before: for a server a host with optional port and scheme as in neodesk.server.url, the mode's name for an access setting, on or off for a switch. For the response state the parts released (block_sessions, isolation). Never written for the permanent password, and left out when the value isn't one of these."
   },
   {
    "path": "neodesk.change.new",
@@ -910,6 +913,40 @@
     "neodesk.device.product"
    ],
    "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.service.stopped\",\"category\":\"device\",\"action\":\"client_service_stopped\",\"outcome\":\"success\",\"severity\":\"info\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"NeoDesk service stopped\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"}}}"
+  },
+  {
+   "type": "client.response.released",
+   "category": "device",
+   "severity": "warning",
+   "outcome": "success",
+   "description": "An administrator of the device released the block of new sessions or the isolation of the device's IT: neodesk --release-response, a change of the servers or an import of a configuration. change.old names what was released (block_sessions, isolation). The device reports it to its server as released_by local_admin.",
+   "fields": [
+    "integration",
+    "neodesk.schema",
+    "neodesk.event.id",
+    "neodesk.event.type",
+    "neodesk.event.category",
+    "neodesk.event.action",
+    "neodesk.event.outcome",
+    "neodesk.event.severity",
+    "neodesk.event.time",
+    "neodesk.event.origin",
+    "neodesk.event.source",
+    "neodesk.event.subject",
+    "neodesk.event.observed_by",
+    "neodesk.server.url",
+    "neodesk.server.rendezvous",
+    "neodesk.server.relay",
+    "neodesk.device.id",
+    "neodesk.device.name",
+    "neodesk.device.os",
+    "neodesk.device.version",
+    "neodesk.device.product",
+    "neodesk.change.setting",
+    "neodesk.change.action",
+    "neodesk.change.old"
+   ],
+   "sample": "{\"integration\":\"neodesk\",\"neodesk\":{\"schema\":1,\"event\":{\"id\":\"0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f\",\"type\":\"client.response.released\",\"category\":\"device\",\"action\":\"client_response_released\",\"outcome\":\"success\",\"severity\":\"warning\",\"time\":\"2026-12-05T10:15:00.123Z\",\"origin\":\"device\",\"source\":\"neodesk\",\"subject\":\"Block or isolation released on the device by an administrator\",\"observed_by\":\"service\"},\"server\":{\"url\":\"https://desk.example.com\",\"rendezvous\":\"desk.example.com\",\"relay\":\"desk.example.com:21117\"},\"device\":{\"id\":\"123456789\",\"name\":\"pc-01\",\"os\":\"windows\",\"version\":\"1.6.0\",\"product\":\"companion\"},\"change\":{\"setting\":\"response_state\",\"action\":\"removed\",\"old\":\"block_sessions isolation\"}}}"
   },
   {
    "type": "client.audit.dropped",
