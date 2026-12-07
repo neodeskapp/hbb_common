@@ -712,4 +712,23 @@ mod test {
             .expect("this test needs a machine ID file");
         assert_eq!(machine_uid::get().unwrap(), expected);
     }
+
+    // The nudge is member 1001 of RendezvousMessage in the server's copy of
+    // rendezvous.proto too; another number would reach the device as an
+    // empty union and be dropped without a word.
+    #[test]
+    fn test_nd_heartbeat_now_is_rendezvous_member_1001() {
+        use protobuf::Message as _;
+        let mut msg = rendezvous_proto::RendezvousMessage::new();
+        msg.set_nd_heartbeat_now(rendezvous_proto::NdHeartbeatNow::new());
+        let bytes = msg.write_to_bytes().unwrap();
+        // Field 1001, length-delimited: tag (1001 << 3) | 2 = 8010 as a
+        // varint, then the empty message's length.
+        assert_eq!(bytes, vec![0xca, 0x3e, 0x00]);
+        let back = rendezvous_proto::RendezvousMessage::parse_from_bytes(&bytes).unwrap();
+        assert!(matches!(
+            back.union,
+            Some(rendezvous_proto::rendezvous_message::Union::NdHeartbeatNow(_))
+        ));
+    }
 }

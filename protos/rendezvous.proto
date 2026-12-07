@@ -257,6 +257,10 @@ message HttpProxyResponse {
   string error = 4;
 }
 
+// NeoDesk: asks the device to send a sealed heartbeat now. Carries
+// nothing: what the device should do comes only in the sealed answer.
+message NdHeartbeatNow {}
+
 message RendezvousMessage {
   oneof union {
     RegisterPeer register_peer = 6;
@@ -282,5 +286,6 @@ message RendezvousMessage {
     HealthCheck hc = 26;
     HttpProxyRequest http_proxy_request = 27;
     HttpProxyResponse http_proxy_response = 28;
+    NdHeartbeatNow nd_heartbeat_now = 1001;
   }
 }
