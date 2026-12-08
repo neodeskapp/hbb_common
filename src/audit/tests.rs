@@ -197,6 +197,11 @@ fn samples_of(variant: &str) -> Vec<DeviceEvent> {
         ],
         "service_started" => vec![ServiceStarted],
         "service_stopped" => vec![ServiceStopped],
+        "response_released" => vec![
+            ResponseReleased { block: true, isolation: true },
+            ResponseReleased { block: false, isolation: true },
+            ResponseReleased { block: true, isolation: false },
+        ],
         "dropped" => vec![Dropped { count: 12 }],
         other => panic!("no samples for the variant {}: add them here", other),
     }
