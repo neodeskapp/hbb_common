@@ -236,6 +236,28 @@ impl VerificationMethod {
     }
 }
 
+/// The decision about unattended access that NeoDesk Desktop keeps from
+/// its server's sealed answer (neodeskapp/neodesk#1017): off closes its
+/// permanent password.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerDecision {
+    On,
+    Off,
+}
+
+impl ServerDecision {
+    /// The decision of the kept value ("on", "off"); None for none or a
+    /// value the app never keeps.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// A change to how the device lets callers in. A value the app doesn't
 /// know is None: the line says it changed, without it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -251,6 +273,11 @@ pub enum AccessChange {
         old: Option<VerificationMethod>,
         new: Option<VerificationMethod>,
     },
+    /// An administrator of the device removed the server's decision about
+    /// unattended access (`neodesk --clear-unattended-access`). Only that
+    /// clear is written; the server's own answers are in the server's
+    /// audit.
+    ServerDecision { old: ServerDecision },
 }
 
 /// How a file transfer job ended.
@@ -903,6 +930,11 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> Result<String, Li
                 b.text(CHANGE, "action", "changed");
                 b.text(CHANGE, "old", &old.map(|m| snake(&m)).unwrap_or_default());
                 b.text(CHANGE, "new", &new.map(|m| snake(&m)).unwrap_or_default());
+            }
+            AccessChange::ServerDecision { old } => {
+                b.text(CHANGE, "setting", "server_decision");
+                b.text(CHANGE, "action", "removed");
+                b.text(CHANGE, "old", &snake(old));
             }
         },
         ServerChanged { setting, old, new } => {

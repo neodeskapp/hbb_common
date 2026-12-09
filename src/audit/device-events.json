@@ -407,7 +407,8 @@
     "api_server",
     "audit_file",
     "audit_file_names",
-    "response_state"
+    "response_state",
+    "server_decision"
    ],
    "new": true,
    "description": "The setting that changed."
@@ -427,7 +428,7 @@
    "path": "neodesk.change.old",
    "type": "string",
    "new": true,
-   "description": "The value before: for a server a host with optional port and scheme as in neodesk.server.url, the mode's name for an access setting, on or off for a switch. For the response state the parts released (block_sessions, isolation). Never written for the permanent password, and left out when the value isn't one of these."
+   "description": "The value before: for a server a host with optional port and scheme as in neodesk.server.url, the mode's name for an access setting, on or off for a switch. For the response state the parts released (block_sessions, isolation), for the server's decision on or off. Never written for the permanent password, and left out when the value isn't one of these."
   },
   {
    "path": "neodesk.change.new",
@@ -747,7 +748,7 @@
    "category": "device",
    "severity": "warning",
    "outcome": "success",
-   "description": "The permanent password was set, changed or removed, or how the device accepts callers changed.",
+   "description": "The permanent password was set, changed or removed, or how the device accepts callers changed, or an administrator of the device removed its server's decision about unattended access (neodesk --clear-unattended-access: change.setting server_decision, change.old on or off).",
    "fields": [
     "integration",
     "neodesk.schema",

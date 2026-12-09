@@ -30,7 +30,7 @@ pub mod pipeline;
 pub use event::{
     clip, endpoint, line, AccessChange, ApproveMode, AuditSetting, Context, DeviceEvent,
     Direction, Elevation, EndReason, FileTransfer, LetIn, LineError, PasswordChange, Peer, Product,
-    Record, Refusal, Route, SecondFactor, ServerSetting, Session, SessionKind, Start,
+    Record, Refusal, Route, SecondFactor, ServerDecision, ServerSetting, Session, SessionKind, Start,
     TransferResult, VerificationMethod, Via, MAX_VALUE,
 };
 pub use file::{FileSink, Folder, Full, StateMode, Unavailable};
