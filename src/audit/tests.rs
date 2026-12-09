@@ -167,6 +167,9 @@ fn samples_of(variant: &str) -> Vec<DeviceEvent> {
                 old: Some(VerificationMethod::OneTimePassword),
                 new: None,
             }),
+            UnattendedChanged(AccessChange::ServerDecision {
+                old: event::ServerDecision::Off,
+            }),
         ],
         "server_changed" => vec![
             ServerChanged {
@@ -534,6 +537,27 @@ fn the_password_change_never_carries_a_value() {
     assert_eq!(l["neodesk.change.action"], "changed");
     assert!(!l.contains_key("neodesk.change.old"));
     assert!(!l.contains_key("neodesk.change.new"));
+}
+
+/// neodeskapp/neodesk#1017: an administrator's clear of the server's
+/// decision is written as the removal of the setting server_decision, with
+/// the value before and nothing after.
+#[test]
+fn the_clear_of_the_servers_decision_says_what_it_removed() {
+    for (old, text) in [(event::ServerDecision::Off, "off"), (event::ServerDecision::On, "on")] {
+        let line = canonical(&DeviceEvent::UnattendedChanged(AccessChange::ServerDecision { old }), true);
+        check_line(&description(), &line).unwrap();
+        let l = leaves(&line);
+        assert_eq!(l["neodesk.event.type"], "client.unattended_changed");
+        assert_eq!(l["neodesk.change.setting"], "server_decision");
+        assert_eq!(l["neodesk.change.action"], "removed");
+        assert_eq!(l["neodesk.change.old"], text);
+        assert!(!l.contains_key("neodesk.change.new"));
+    }
+    assert_eq!(event::ServerDecision::parse(" off "), Some(event::ServerDecision::Off));
+    assert_eq!(event::ServerDecision::parse("on"), Some(event::ServerDecision::On));
+    assert_eq!(event::ServerDecision::parse(""), None);
+    assert_eq!(event::ServerDecision::parse("maybe"), None);
 }
 
 #[test]
