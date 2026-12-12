@@ -101,6 +101,14 @@ static MEMORY_SECRETS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// holds the device's secrets (L442).
 pub const SECRET_OPTIONS: &[&str] = &[keys::OPTION_2FA];
 
+/// Options only the process that keeps them writes: the record of the
+/// display settings Windows privacy mode changed, which the service writes
+/// back beneath HKLM. Options or a config another process sends keep this
+/// process's value of them, or their absence, and other processes don't get
+/// them. Unlike [`SECRET_OPTIONS`] they are never handed over from a
+/// profile.
+pub const HOST_OPTIONS: &[&str] = &[keys::OPTION_REG_RECOVERY];
+
 /// What an install's `--import-config` did, see [`Config::import_profile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileImport {
@@ -154,6 +162,27 @@ impl ProfileSecrets {
 fn remove_secret_options(options: &mut HashMap<String, String>) {
     for key in SECRET_OPTIONS {
         options.remove(*key);
+    }
+}
+
+fn remove_host_options(options: &mut HashMap<String, String>) {
+    for key in HOST_OPTIONS {
+        options.remove(*key);
+    }
+}
+
+/// Puts the [`HOST_OPTIONS`] of `from` into `options`, or takes them out of
+/// `options` where `from` has none.
+fn keep_host_options(options: &mut HashMap<String, String>, from: &HashMap<String, String>) {
+    for key in HOST_OPTIONS {
+        match from.get(*key) {
+            Some(value) => {
+                options.insert((*key).to_owned(), value.clone());
+            }
+            None => {
+                options.remove(*key);
+            }
+        }
     }
 }
 
@@ -752,6 +781,7 @@ impl Config2 {
     pub fn get_for_other_process() -> Config2 {
         let mut config = Self::get();
         remove_secret_options(&mut config.options);
+        remove_host_options(&mut config.options);
         config.unlock_pin.clear();
         config
     }
@@ -762,6 +792,7 @@ impl Config2 {
     pub fn set_from_other_process(mut cfg: Config2) -> bool {
         let own = CONFIG2.read().unwrap();
         keep_secret_options(&mut cfg.options, &own.options);
+        keep_host_options(&mut cfg.options, &own.options);
         cfg.unlock_pin = own.unlock_pin.clone();
         drop(own);
         Self::set(cfg)
@@ -2067,13 +2098,19 @@ impl Config {
     pub fn get_options_for_other_process() -> HashMap<String, String> {
         let mut options = Self::get_options();
         remove_secret_options(&mut options);
+        remove_host_options(&mut options);
         options
     }
 
     /// Takes the options another process of the client sent and keeps this
-    /// process's secret options, whatever the options sent carry (L442).
+    /// process's secret options (L442) and [`HOST_OPTIONS`], whatever the
+    /// options sent carry.
     pub fn set_options_from_other_process(mut v: HashMap<String, String>) {
-        keep_secret_options(&mut v, &CONFIG2.read().unwrap().options);
+        {
+            let own = CONFIG2.read().unwrap();
+            keep_secret_options(&mut v, &own.options);
+            keep_host_options(&mut v, &own.options);
+        }
         Self::set_options(v);
     }
 
@@ -3896,6 +3933,9 @@ pub fn allow_insecure_tls_fallback() -> bool {
 pub mod keys {
     /// The 2FA secret (TOTP), see [`super::SECRET_OPTIONS`].
     pub const OPTION_2FA: &str = "2fa";
+    /// The display settings Windows privacy mode changed, to restore them
+    /// (see [`super::HOST_OPTIONS`]).
+    pub const OPTION_REG_RECOVERY: &str = "reg_recovery";
     pub const OPTION_VIEW_ONLY: &str = "view_only";
     pub const OPTION_SHOW_MONITORS_TOOLBAR: &str = "show_monitors_toolbar";
     pub const OPTION_COLLAPSE_TOOLBAR: &str = "collapse_toolbar";
@@ -5566,6 +5606,53 @@ pub(crate) mod tests {
             sent2.options.get("custom-rendezvous-server").map(String::as_str),
             Some("x")
         );
+    }
+
+    #[test]
+    fn test_another_process_can_neither_read_nor_write_host_options() {
+        let _guard = config_state_test_lock();
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+        let own = r#"{"path":"SYSTEM\\own","key":"Recent"}"#;
+        Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), own.to_owned());
+        Config::set_option("custom-rendezvous-server".to_owned(), "example.org".to_owned());
+
+        assert!(!Config::get_options_for_other_process().contains_key(keys::OPTION_REG_RECOVERY));
+        assert!(!Config2::get_for_other_process()
+            .options
+            .contains_key(keys::OPTION_REG_RECOVERY));
+
+        let planted = r#"{"path":"SOFTWARE\\planted","key":"Run"}"#;
+        let mut options = Config::get_options_for_other_process();
+        options.insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        options.insert("custom-rendezvous-server".to_owned(), "other.example.org".to_owned());
+        Config::set_options_from_other_process(options);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), own);
+        assert_eq!(Config::get_option("custom-rendezvous-server"), "other.example.org");
+
+        let mut config2 = Config2::get_for_other_process();
+        config2
+            .options
+            .insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        Config2::set_from_other_process(config2);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), own);
+
+        // Absent stays absent: a stale copy can't bring one back
+        Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), String::new());
+        let mut options = Config::get_options_for_other_process();
+        options.insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        Config::set_options_from_other_process(options);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), "");
+        let mut config2 = Config2::get_for_other_process();
+        config2
+            .options
+            .insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        Config2::set_from_other_process(config2);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), "");
+
+        // The process that keeps it still writes it
+        Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), own.to_owned());
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), own);
     }
 
     #[test]
