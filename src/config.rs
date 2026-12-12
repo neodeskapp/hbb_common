@@ -454,8 +454,8 @@ pub struct PeerConfig {
     #[serde(flatten)]
     pub follow_remote_window: FollowRemoteWindow,
     #[serde(
-        default,
-        deserialize_with = "deserialize_string",
+        default = "PeerConfig::default_keyboard_mode",
+        deserialize_with = "PeerConfig::deserialize_keyboard_mode",
         skip_serializing_if = "String::is_empty"
     )]
     pub keyboard_mode: String,
@@ -539,7 +539,7 @@ impl Default for PeerConfig {
             show_quality_monitor: Default::default(),
             follow_remote_cursor: Default::default(),
             follow_remote_window: Default::default(),
-            keyboard_mode: Default::default(),
+            keyboard_mode: Self::default_keyboard_mode(),
             view_only: Default::default(),
             show_my_cursor: Default::default(),
             reverse_mouse_wheel: Self::default_reverse_mouse_wheel(),
@@ -2835,6 +2835,16 @@ impl PeerConfig {
         UserDefaultConfig::read(keys::OPTION_VIEW_STYLE)
     );
     serde_field_string!(
+        default_keyboard_mode,
+        deserialize_keyboard_mode,
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            // Mobile controllers keep their automatic mode when no mode was saved.
+            String::new()
+        } else {
+            UserDefaultConfig::read(keys::OPTION_KEYBOARD_MODE)
+        }
+    );
+    serde_field_string!(
         default_scroll_style,
         deserialize_scroll_style,
         UserDefaultConfig::read(keys::OPTION_SCROLL_STYLE)
@@ -3382,6 +3392,7 @@ impl UserDefaultConfig {
             keys::OPTION_VIEW_STYLE => self.get_string(key, "adaptive", vec!["original"]),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             keys::OPTION_VIEW_STYLE => self.get_string(key, "original", vec!["adaptive"]),
+            keys::OPTION_KEYBOARD_MODE => self.get_string(key, "map", vec!["legacy", "translate"]),
             keys::OPTION_SCROLL_STYLE => {
                 self.get_string(key, "scrollauto", vec!["scrolledge", "scrollbar"])
             }
@@ -3918,6 +3929,7 @@ pub mod keys {
     pub const OPTION_USE_ALL_MY_DISPLAYS_FOR_THE_REMOTE_SESSION: &str =
         "use_all_my_displays_for_the_remote_session";
     pub const OPTION_VIEW_STYLE: &str = "view_style";
+    pub const OPTION_KEYBOARD_MODE: &str = "keyboard_mode";
     pub const OPTION_SCROLL_STYLE: &str = "scroll_style";
     pub const OPTION_EDGE_SCROLL_EDGE_THICKNESS: &str = "edge-scroll-edge-thickness";
     pub const OPTION_IMAGE_QUALITY: &str = "image_quality";
@@ -4139,6 +4151,7 @@ pub mod keys {
         OPTION_DISPLAYS_AS_INDIVIDUAL_WINDOWS,
         OPTION_USE_ALL_MY_DISPLAYS_FOR_THE_REMOTE_SESSION,
         OPTION_VIEW_STYLE,
+        OPTION_KEYBOARD_MODE,
         OPTION_TERMINAL_PERSISTENT,
         OPTION_SCROLL_STYLE,
         OPTION_EDGE_SCROLL_EDGE_THICKNESS,
@@ -4431,6 +4444,52 @@ pub(crate) mod tests {
         let _guard = config_state_test_lock();
         let _state_guard = ConfigStateTestGuard::new(config, hard_settings);
         test()
+    }
+
+    #[test]
+    fn new_peer_keyboard_mode_uses_the_desktop_default() {
+        let _guard = config_state_test_lock();
+        let key = keys::OPTION_KEYBOARD_MODE;
+        let previous = OVERWRITE_DISPLAY_SETTINGS
+            .write()
+            .unwrap()
+            .insert(key.into(), "translate".into());
+        let new_peer = PeerConfig::default().keyboard_mode;
+        let unset = toml::from_str::<PeerConfig>("").unwrap()
+            .keyboard_mode;
+        let empty = toml::from_str::<PeerConfig>(r#"keyboard_mode = """#)
+            .unwrap()
+            .keyboard_mode;
+        let saved = toml::from_str::<PeerConfig>(r#"keyboard_mode = "legacy""#)
+            .unwrap()
+            .keyboard_mode;
+        let mut settings = OVERWRITE_DISPLAY_SETTINGS.write().unwrap();
+        if let Some(value) = previous {
+            settings.insert(key.into(), value);
+        } else {
+            settings.remove(key);
+        }
+        drop(settings);
+
+        let expected = if cfg!(any(target_os = "android", target_os = "ios")) {
+            ""
+        } else {
+            "translate"
+        };
+        assert_eq!(new_peer, expected);
+        assert_eq!(unset, expected);
+        assert_eq!(empty, expected);
+        assert_eq!(saved, "legacy");
+    }
+
+    #[test]
+    fn unset_or_invalid_keyboard_display_default_uses_map() {
+        let _guard = config_state_test_lock();
+        let key = keys::OPTION_KEYBOARD_MODE;
+        let mut defaults = UserDefaultConfig::default();
+        assert_eq!(defaults.get(key), "map");
+        defaults.options.insert(key.into(), "invalid".into());
+        assert_eq!(defaults.get(key), "map");
     }
 
     #[test]
@@ -6183,6 +6242,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_peer_config_deserialize() {
+        let _guard = config_state_test_lock();
         let default_peer_config = toml::from_str::<PeerConfig>("").unwrap();
         // test custom_resolution
         {
@@ -6227,6 +6287,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_store_load() {
+        let _guard = config_state_test_lock();
         let peerconfig_id = "123456789";
         let cfg: PeerConfig = Default::default();
         cfg.store(&peerconfig_id);
