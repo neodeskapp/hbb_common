@@ -115,13 +115,42 @@ pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpS
     Ok(socket)
 }
 
+/// A failed connection to a name that resolved to more than one address.
+#[derive(Debug)]
+pub struct TcpConnectError {
+    target: String,
+    attempts: Vec<(SocketAddr, anyhow::Error)>,
+}
+
+impl TcpConnectError {
+    pub fn attempts(&self) -> &[(SocketAddr, anyhow::Error)] {
+        &self.attempts
+    }
+}
+
+impl std::fmt::Display for TcpConnectError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Failed to connect to {}", self.target)?;
+        for (addr, error) in &self.attempts {
+            write!(formatter, "; {addr}: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for TcpConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.attempts.last().map(|(_, error)| error.as_ref())
+    }
+}
+
 impl FramedStream {
     pub async fn new<T: ToSocketAddrs + std::fmt::Display>(
         remote_addr: T,
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
-        let mut last_error = None;
+        let mut attempts = Vec::new();
         for remote_addr in lookup_host(&remote_addr).await? {
             let local = if let Some(addr) = local_addr {
                 addr
@@ -144,14 +173,22 @@ impl FramedStream {
                         0,
                     ));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => attempts.push((remote_addr, error)),
             }
         }
-        if let Some(error) = last_error {
-            let message = format!("Failed to connect to {remote_addr}: {error}");
-            return Err(error.context(message));
+        match attempts.len() {
+            0 => bail!("Failed to connect to {remote_addr}"),
+            1 => {
+                let (_, error) = attempts.pop().unwrap();
+                let message = format!("Failed to connect to {remote_addr}: {error}");
+                Err(error.context(message))
+            }
+            _ => Err(TcpConnectError {
+                target: remote_addr.to_string(),
+                attempts,
+            }
+            .into()),
         }
-        bail!(format!("Failed to connect to {remote_addr}"));
     }
 
     pub async fn connect<'t, T>(
@@ -449,6 +486,30 @@ mod tests {
             Some(ErrorKind::ConnectionRefused)
         );
         assert!(error.to_string().contains(&addr.to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_connect_reports_each_attempt_for_a_dual_stack_host() {
+        let local = "127.0.0.1:0".parse().unwrap();
+        let err = FramedStream::new("localhost:0", Some(local), 1_000)
+            .await
+            .err()
+            .unwrap();
+        let message = err.to_string();
+        assert!(message.contains("127.0.0.1:0"), "{}", message);
+        assert!(message.contains("[::1]:0"), "{}", message);
+        let attempts = err.downcast_ref::<TcpConnectError>().unwrap().attempts();
+        assert_eq!(attempts.len(), 2);
+        for (address, cause) in attempts {
+            let os_error = cause.downcast_ref::<io::Error>().unwrap();
+            let expected = if address.is_ipv4() {
+                crate::libc::ECONNREFUSED
+            } else {
+                crate::libc::EAFNOSUPPORT
+            };
+            assert_eq!(os_error.raw_os_error(), Some(expected));
+        }
     }
 
     const INITIATOR_PK: [u8; 32] = [1u8; 32];
