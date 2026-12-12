@@ -6376,18 +6376,17 @@ pub(crate) mod tests {
             .write()
             .unwrap()
             .insert("c".to_string(), "a".to_string());
-        USER_DEFAULT_CONFIG
-            .write()
-            .unwrap()
-            .0
-            .options
-            .insert("a".to_string(), "b".to_string());
-        USER_DEFAULT_CONFIG
-            .write()
-            .unwrap()
-            .0
-            .options
-            .insert("b".to_string(), "b".to_string());
+        {
+            // read() loads the file again once its copy is a second old,
+            // which would drop what this test puts in: the copy counts as
+            // fresh from here on
+            let mut user_default = USER_DEFAULT_CONFIG.write().unwrap();
+            // as after a slow test before this one
+            user_default.1 = Instant::now() - Duration::from_secs(2);
+            user_default.0.options.insert("a".to_string(), "b".to_string());
+            user_default.0.options.insert("b".to_string(), "b".to_string());
+            user_default.1 = Instant::now();
+        }
         OVERWRITE_DISPLAY_SETTINGS
             .write()
             .unwrap()
