@@ -9,7 +9,6 @@ use crate::{
     tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
     ResultType,
 };
-use anyhow::bail;
 use async_recursion::async_recursion;
 use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
@@ -175,13 +174,15 @@ impl WsFramedStream {
                     );
                     if let tungstenite::Error::Http(response) = &e {
                         if response.status().is_redirection() {
-                            bail!(
+                            let message = format!(
                                 "WebSocket connection failed ({}). The server may not support WebSocket.",
                                 e
-                            )
+                            );
+                            return Err(anyhow::Error::new(e).context(message));
                         }
                     }
-                    bail!("WebSocket error: {}", e)
+                    let message = format!("WebSocket error: {e}");
+                    Err(anyhow::Error::new(e).context(message))
                 }
             },
         }
@@ -307,10 +308,10 @@ impl WsFramedStream {
                 Ok(msg) => msg,
                 Err(e) => {
                     log::error!("{}", e);
-                    return Some(Err(Error::new(
-                        ErrorKind::Other,
-                        format!("WebSocket protocol error: {}", e),
-                    )));
+                    return Some(Err(match e {
+                        tungstenite::Error::Io(error) => error,
+                        error => Error::new(ErrorKind::Other, error),
+                    }));
                 }
             };
 
@@ -434,6 +435,58 @@ mod tests {
         Config2StateGuard, ConfigFileRestoreGuard, ConfigStateTestGuard, CONFIG_STATE_TEST_LOCK,
     };
     use crate::config::{keys, Config, Config2};
+
+    #[tokio::test]
+    async fn websocket_connect_keeps_the_connection_refused_error() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("ws://{}", socket.local_addr().unwrap());
+        let error =
+            WsFramedStream::try_connect(&url, 1_000, TlsType::Plain, true, Some(false), Some(false))
+                .await
+                .err()
+                .unwrap();
+        assert!(matches!(
+            error.downcast_ref::<tungstenite::Error>(),
+            Some(tungstenite::Error::Io(err)) if err.kind() == ErrorKind::ConnectionRefused
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_read_keeps_the_protocol_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _stream = tokio_tungstenite::accept_async(socket).await.unwrap();
+        });
+        let stream = WsFramedStream::try_connect(
+            &format!("ws://{addr}"),
+            1_000,
+            TlsType::Plain,
+            true,
+            Some(false),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let mut connection = WsFramedStream {
+            stream,
+            addr,
+            encrypt: None,
+            send_timeout: 0,
+        };
+        let error = timeout(Duration::from_secs(1), connection.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error.get_ref().and_then(|cause| cause.downcast_ref::<tungstenite::Error>()),
+            Some(tungstenite::Error::Protocol(_))
+        ));
+    }
 
     #[test]
     fn test_check_ws() {
