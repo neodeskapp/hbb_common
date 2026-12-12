@@ -121,16 +121,20 @@ impl FramedStream {
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
+        let mut last_error = None;
         for remote_addr in lookup_host(&remote_addr).await? {
             let local = if let Some(addr) = local_addr {
                 addr
             } else {
                 crate::config::Config::get_any_listen_addr(remote_addr.is_ipv4())
             };
-            if let Ok(socket) = new_socket(local, true) {
-                if let Ok(Ok(stream)) =
-                    super::timeout(ms_timeout, socket.connect(remote_addr)).await
-                {
+            let result: ResultType<_> = async {
+                let socket = new_socket(local, true)?;
+                Ok(super::timeout(ms_timeout, socket.connect(remote_addr)).await??)
+            }
+            .await;
+            match result {
+                Ok(stream) => {
                     stream.set_nodelay(true).ok();
                     let addr = stream.local_addr()?;
                     return Ok(Self(
@@ -140,7 +144,12 @@ impl FramedStream {
                         0,
                     ));
                 }
+                Err(error) => last_error = Some(error),
             }
+        }
+        if let Some(error) = last_error {
+            let message = format!("Failed to connect to {remote_addr}: {error}");
+            return Err(error.context(message));
         }
         bail!(format!("Failed to connect to {remote_addr}"));
     }
@@ -428,6 +437,19 @@ impl Encrypt {
 mod tests {
     use super::*;
     use std::convert::TryInto;
+
+    #[tokio::test]
+    async fn tcp_connect_keeps_the_connection_refused_error() {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let error = FramedStream::new(addr, None, 1_000).await.err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(ErrorKind::ConnectionRefused)
+        );
+        assert!(error.to_string().contains(&addr.to_string()));
+    }
 
     const INITIATOR_PK: [u8; 32] = [1u8; 32];
     const RESPONDER_PK: [u8; 32] = [2u8; 32];
