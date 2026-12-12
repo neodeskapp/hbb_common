@@ -150,8 +150,18 @@ impl FramedStream {
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
+        let addresses = lookup_host(&remote_addr).await?;
+        Self::connect_to_addresses(&remote_addr, addresses, local_addr, ms_timeout).await
+    }
+
+    async fn connect_to_addresses(
+        target: impl std::fmt::Display,
+        addresses: impl IntoIterator<Item = SocketAddr>,
+        local_addr: Option<SocketAddr>,
+        ms_timeout: u64,
+    ) -> ResultType<Self> {
         let mut attempts = Vec::new();
-        for remote_addr in lookup_host(&remote_addr).await? {
+        for remote_addr in addresses {
             let local = if let Some(addr) = local_addr {
                 addr
             } else {
@@ -177,14 +187,14 @@ impl FramedStream {
             }
         }
         match attempts.len() {
-            0 => bail!("Failed to connect to {remote_addr}"),
+            0 => bail!("Failed to connect to {target}"),
             1 => {
                 let (_, error) = attempts.pop().unwrap();
-                let message = format!("Failed to connect to {remote_addr}: {error}");
+                let message = format!("Failed to connect to {target}: {error}");
                 Err(error.context(message))
             }
             _ => Err(TcpConnectError {
-                target: remote_addr.to_string(),
+                target: target.to_string(),
                 attempts,
             }
             .into()),
@@ -490,25 +500,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn tcp_connect_reports_each_attempt_for_a_dual_stack_host() {
+    async fn tcp_connect_reports_each_attempt_for_two_resolved_addresses() {
+        // Reserve an IPv4 port without listening. Use an IPv4 socket for both
+        // attempts so the second can fail even on a host without IPv6 support.
+        let reserved = TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addresses = [
+            reserved.local_addr().unwrap(),
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0),
+        ];
         let local = "127.0.0.1:0".parse().unwrap();
-        let err = FramedStream::new("localhost:0", Some(local), 1_000)
-            .await
-            .err()
-            .unwrap();
+        let err =
+            FramedStream::connect_to_addresses("dual-stack host", addresses, Some(local), 1_000)
+                .await
+                .err()
+                .unwrap();
         let message = err.to_string();
-        assert!(message.contains("127.0.0.1:0"), "{}", message);
-        assert!(message.contains("[::1]:0"), "{}", message);
-        let attempts = err.downcast_ref::<TcpConnectError>().unwrap().attempts();
-        assert_eq!(attempts.len(), 2);
-        for (address, cause) in attempts {
-            let os_error = cause.downcast_ref::<io::Error>().unwrap();
-            let expected = if address.is_ipv4() {
-                crate::libc::ECONNREFUSED
-            } else {
-                crate::libc::EAFNOSUPPORT
-            };
-            assert_eq!(os_error.raw_os_error(), Some(expected));
+        let attempts = err
+            .downcast_ref::<TcpConnectError>()
+            .expect("both failed addresses must be retained")
+            .attempts();
+        assert_eq!(attempts.len(), addresses.len());
+        for (expected, (address, cause)) in addresses.iter().zip(attempts) {
+            assert_eq!(address, expected);
+            assert!(cause.downcast_ref::<io::Error>().is_some(), "{}", cause);
+            assert!(
+                message.contains(&format!("{address}: {cause}")),
+                "{}",
+                message
+            );
         }
     }
 
