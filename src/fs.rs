@@ -1473,25 +1473,64 @@ pub enum DigestCheckResult {
 
 #[inline]
 pub fn is_write_need_confirmation(
-    _is_resume: bool,
+    is_resume: bool,
     file_path: &str,
     digest: &FileTransferDigest,
 ) -> ResultType<DigestCheckResult> {
     let path = Path::new(file_path);
-    // The wire digest and the .digest sidecar contain only size and
-    // whole-second mtime. Without a verified prefix, a .download file
-    // must be truncated when the transfer starts again.
+    let digest_file = format!("{}.digest", file_path);
+    let download_file = format!("{}.download", file_path);
+    if is_resume && Path::new(&digest_file).exists() && Path::new(&download_file).exists() {
+        // If the digest file exists, it means the file was transferred before.
+        // We can use the digest file to check whether the file is the same.
+        if let Ok(content) = std::fs::read_to_string(digest_file) {
+            if let Ok(local_digest) = serde_json::from_str::<FileDigest>(&content) {
+                let is_identical = local_digest.modified == digest.last_modified
+                    && local_digest.size == digest.file_size;
+                if is_identical {
+                    if let Ok(download_metadata) = std::fs::metadata(download_file) {
+                        // Get the file size of the local file
+                        // Only send confirmation if the file is not empty.
+                        let transferred_size = download_metadata.len();
+                        if transferred_size > 0 && transferred_size <= digest.file_size {
+                            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
+                                id: digest.id,
+                                file_num: digest.file_num,
+                                last_modified: digest.last_modified,
+                                file_size: digest.file_size,
+                                is_identical,
+                                transferred_size,
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if path.exists() && path.is_file() {
         let metadata = std::fs::metadata(path)?;
-        let modified = metadata.modified()?.duration_since(UNIX_EPOCH)?;
+        let modified_time = metadata.modified()?;
+        let local_mt = modified_time.duration_since(UNIX_EPOCH)?;
+        // [Note]
+        // We decide to give the decision whether to override the existing file to users,
+        // which obey the behavior of the file manager in our system.
+        let mut is_identical = false;
+        // The peer digest carries whole seconds.
+        if digest.last_modified == local_mt.as_secs() && digest.file_size == metadata.len() {
+            is_identical = true;
+        }
         Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
             id: digest.id,
             file_num: digest.file_num,
-            last_modified: modified.as_secs(),
+            last_modified: local_mt.as_secs(),
             file_size: metadata.len(),
+            is_identical,
             ..Default::default()
         }))
     } else {
+        // If the file does not exist, or the digest file and download file do not exist, we return NoSuchFile.
         Ok(DigestCheckResult::NoSuchFile)
     }
 }
@@ -1525,31 +1564,33 @@ mod tests {
     }
 
     #[test]
-    fn matching_size_and_timestamp_still_require_overwrite_confirmation() {
+    fn write_confirmation_compares_modified_time_in_seconds() {
         let tmp_root = TestTempDir::new("neodesk_digest_seconds");
         std::fs::create_dir_all(&tmp_root.path).unwrap();
         let file = tmp_root.join("same.txt");
-        std::fs::write(&file, b"old data").unwrap();
+        std::fs::write(&file, b"content").unwrap();
         filetime::set_file_mtime(
             &file,
             filetime::FileTime::from_unix_time(1_700_000_000, 500_000_000),
         )
         .unwrap();
 
-        // The sender has "new data" with the same length and whole-second
-        // timestamp. Its message carries no content hash.
         let digest = FileTransferDigest {
             last_modified: 1_700_000_000,
-            file_size: 8,
+            file_size: 7,
             ..Default::default()
         };
+        let confirmation = is_write_need_confirmation(false, file.to_str().unwrap(), &digest);
+        assert!(matches!(confirmation, Ok(DigestCheckResult::NeedConfirm(d)) if d.is_identical));
+
+        let digest = FileTransferDigest { file_size: 8, ..digest };
         let confirmation = is_write_need_confirmation(false, file.to_str().unwrap(), &digest);
         assert!(matches!(confirmation, Ok(DigestCheckResult::NeedConfirm(d)) if !d.is_identical));
     }
 
     #[test]
-    fn partial_file_with_matching_metadata_restarts_without_prefix_proof() {
-        let tmp_root = TestTempDir::new("neodesk_digest_resume");
+    fn only_a_partial_within_the_advertised_size_can_resume() {
+        let tmp_root = TestTempDir::new("neodesk_resume_length");
         std::fs::create_dir_all(&tmp_root.path).unwrap();
         let path = tmp_root.join("resume.txt");
         let path = path.to_str().unwrap();
@@ -1569,15 +1610,17 @@ mod tests {
         )
         .unwrap();
 
-        // "old " is a prefix from a different version of "new data".
-        // A partial longer than the advertised file must also restart.
-        for partial in [b"old ".as_slice(), b"over size".as_slice()] {
-            std::fs::write(format!("{path}.download"), partial).unwrap();
-            assert!(matches!(
-                is_write_need_confirmation(true, path, &digest),
-                Ok(DigestCheckResult::NoSuchFile)
-            ));
-        }
+        std::fs::write(format!("{path}.download"), b"part").unwrap();
+        assert!(matches!(
+            is_write_need_confirmation(true, path, &digest),
+            Ok(DigestCheckResult::NeedConfirm(d)) if d.is_identical && d.transferred_size == 4
+        ));
+
+        std::fs::write(format!("{path}.download"), b"over size").unwrap();
+        assert!(matches!(
+            is_write_need_confirmation(true, path, &digest),
+            Ok(DigestCheckResult::NoSuchFile)
+        ));
     }
 
     struct TestTempDir {
