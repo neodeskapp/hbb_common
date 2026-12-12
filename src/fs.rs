@@ -5,7 +5,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::atomic::{AtomicI32, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_derive::{Deserialize, Serialize};
@@ -454,7 +454,7 @@ fn get_ext(name: &str) -> &str {
 fn is_compressed_file(name: &str) -> bool {
     let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "png", "jpg"];
     let ext = get_ext(name);
-    compressed_exts.contains(&ext)
+    compressed_exts.iter().any(|x| ext.eq_ignore_ascii_case(x))
 }
 
 pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
@@ -1492,7 +1492,7 @@ pub fn is_write_need_confirmation(
                         // Get the file size of the local file
                         // Only send confirmation if the file is not empty.
                         let transferred_size = download_metadata.len();
-                        if transferred_size > 0 {
+                        if transferred_size > 0 && transferred_size <= digest.file_size {
                             return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
                                 id: digest.id,
                                 file_num: digest.file_num,
@@ -1512,13 +1512,13 @@ pub fn is_write_need_confirmation(
     if path.exists() && path.is_file() {
         let metadata = std::fs::metadata(path)?;
         let modified_time = metadata.modified()?;
-        let remote_mt = Duration::from_secs(digest.last_modified);
         let local_mt = modified_time.duration_since(UNIX_EPOCH)?;
         // [Note]
         // We decide to give the decision whether to override the existing file to users,
         // which obey the behavior of the file manager in our system.
         let mut is_identical = false;
-        if remote_mt == local_mt && digest.file_size == metadata.len() {
+        // The peer digest carries whole seconds.
+        if digest.last_modified == local_mt.as_secs() && digest.file_size == metadata.len() {
             is_identical = true;
         }
         Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
@@ -1555,6 +1555,73 @@ pub fn serialize_transfer_job(job: &TransferJob, done: bool, cancel: bool, error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_file_extensions_ignore_case() {
+        assert!(is_compressed_file("IMG_0001.JPG"));
+        assert!(is_compressed_file("Backup.ZIP"));
+        assert!(!is_compressed_file("archive.txt"));
+    }
+
+    #[test]
+    fn write_confirmation_compares_modified_time_in_seconds() {
+        let tmp_root = TestTempDir::new("neodesk_digest_seconds");
+        std::fs::create_dir_all(&tmp_root.path).unwrap();
+        let file = tmp_root.join("same.txt");
+        std::fs::write(&file, b"content").unwrap();
+        filetime::set_file_mtime(
+            &file,
+            filetime::FileTime::from_unix_time(1_700_000_000, 500_000_000),
+        )
+        .unwrap();
+
+        let digest = FileTransferDigest {
+            last_modified: 1_700_000_000,
+            file_size: 7,
+            ..Default::default()
+        };
+        let confirmation = is_write_need_confirmation(false, file.to_str().unwrap(), &digest);
+        assert!(matches!(confirmation, Ok(DigestCheckResult::NeedConfirm(d)) if d.is_identical));
+
+        let digest = FileTransferDigest { file_size: 8, ..digest };
+        let confirmation = is_write_need_confirmation(false, file.to_str().unwrap(), &digest);
+        assert!(matches!(confirmation, Ok(DigestCheckResult::NeedConfirm(d)) if !d.is_identical));
+    }
+
+    #[test]
+    fn only_a_partial_within_the_advertised_size_can_resume() {
+        let tmp_root = TestTempDir::new("neodesk_resume_length");
+        std::fs::create_dir_all(&tmp_root.path).unwrap();
+        let path = tmp_root.join("resume.txt");
+        let path = path.to_str().unwrap();
+        let digest = FileTransferDigest {
+            last_modified: 1_700_000_000,
+            file_size: 8,
+            is_resume: true,
+            ..Default::default()
+        };
+        std::fs::write(
+            format!("{path}.digest"),
+            json!(FileDigest {
+                size: digest.file_size,
+                modified: digest.last_modified,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(format!("{path}.download"), b"part").unwrap();
+        assert!(matches!(
+            is_write_need_confirmation(true, path, &digest),
+            Ok(DigestCheckResult::NeedConfirm(d)) if d.is_identical && d.transferred_size == 4
+        ));
+
+        std::fs::write(format!("{path}.download"), b"over size").unwrap();
+        assert!(matches!(
+            is_write_need_confirmation(true, path, &digest),
+            Ok(DigestCheckResult::NoSuchFile)
+        ));
+    }
 
     struct TestTempDir {
         path: PathBuf,
