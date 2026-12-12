@@ -6376,6 +6376,11 @@ pub(crate) mod tests {
             .write()
             .unwrap()
             .insert("c".to_string(), "a".to_string());
+        // As an earlier test that read the defaults leaves it: loaded more
+        // than a second ago
+        if let Some(earlier) = Instant::now().checked_sub(Duration::from_secs(2)) {
+            USER_DEFAULT_CONFIG.write().unwrap().1 = earlier;
+        }
         USER_DEFAULT_CONFIG
             .write()
             .unwrap()
@@ -6388,6 +6393,10 @@ pub(crate) mod tests {
             .0
             .options
             .insert("b".to_string(), "b".to_string());
+        // The options above live only in the cache: read() would load the
+        // file over them once the cache is older than a second, which an
+        // earlier test that read the defaults can have made it
+        USER_DEFAULT_CONFIG.write().unwrap().1 = Instant::now();
         OVERWRITE_DISPLAY_SETTINGS
             .write()
             .unwrap()
