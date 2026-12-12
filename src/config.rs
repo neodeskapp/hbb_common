@@ -101,6 +101,15 @@ static MEMORY_SECRETS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// holds the device's secrets (L442).
 pub const SECRET_OPTIONS: &[&str] = &[keys::OPTION_2FA];
 
+/// Options only the process that keeps them writes: the record of the
+/// display settings Windows privacy mode changed, which the service writes
+/// back beneath HKLM. Options or a config another process sends keep this
+/// process's value of them, or their absence, and other processes don't get
+/// them. Unlike [`SECRET_OPTIONS`] they are never handed over from a
+/// profile, and an install that imports a profile ([`Config::import_profile`])
+/// keeps the service's own value of them, or their absence.
+pub const HOST_OPTIONS: &[&str] = &[keys::OPTION_REG_RECOVERY];
+
 /// What an install's `--import-config` did, see [`Config::import_profile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileImport {
@@ -154,6 +163,27 @@ impl ProfileSecrets {
 fn remove_secret_options(options: &mut HashMap<String, String>) {
     for key in SECRET_OPTIONS {
         options.remove(*key);
+    }
+}
+
+fn remove_host_options(options: &mut HashMap<String, String>) {
+    for key in HOST_OPTIONS {
+        options.remove(*key);
+    }
+}
+
+/// Puts the [`HOST_OPTIONS`] of `from` into `options`, or takes them out of
+/// `options` where `from` has none.
+fn keep_host_options(options: &mut HashMap<String, String>, from: &HashMap<String, String>) {
+    for key in HOST_OPTIONS {
+        match from.get(*key) {
+            Some(value) => {
+                options.insert((*key).to_owned(), value.clone());
+            }
+            None => {
+                options.remove(*key);
+            }
+        }
     }
 }
 
@@ -730,17 +760,21 @@ impl Config2 {
         return CONFIG2.read().unwrap().clone();
     }
 
-    pub fn set(mut cfg: Config2) -> bool {
+    pub fn set(cfg: Config2) -> bool {
+        Self::set_locked(&mut CONFIG2.write().unwrap(), cfg)
+    }
+
+    /// [`Config2::set`] with the lock already taken.
+    fn set_locked(current: &mut Config2, mut cfg: Config2) -> bool {
         if !Config::holds_secrets() {
             remove_secret_options(&mut cfg.options);
             cfg.unlock_pin.clear();
         }
-        let mut lock = CONFIG2.write().unwrap();
-        if *lock == cfg {
+        if *current == cfg {
             return false;
         }
-        *lock = cfg;
-        lock.store();
+        *current = cfg;
+        current.store();
         true
     }
 
@@ -752,6 +786,7 @@ impl Config2 {
     pub fn get_for_other_process() -> Config2 {
         let mut config = Self::get();
         remove_secret_options(&mut config.options);
+        remove_host_options(&mut config.options);
         config.unlock_pin.clear();
         config
     }
@@ -760,11 +795,13 @@ impl Config2 {
     /// process's secret options and unlock PIN, whatever the config2 sent
     /// carries (L442).
     pub fn set_from_other_process(mut cfg: Config2) -> bool {
-        let own = CONFIG2.read().unwrap();
+        // One write lock from reading what this process keeps to storing, so
+        // a change this process makes meanwhile is neither lost nor undone
+        let mut own = CONFIG2.write().unwrap();
         keep_secret_options(&mut cfg.options, &own.options);
+        keep_host_options(&mut cfg.options, &own.options);
         cfg.unlock_pin = own.unlock_pin.clone();
-        drop(own);
-        Self::set(cfg)
+        Self::set_locked(&mut own, cfg)
     }
 }
 
@@ -1171,7 +1208,13 @@ impl Config {
         let config = modified > crate::get_modified_time(&Config::file())
             && modified < crate::get_exe_time()
             && store_path(Config::file(), config).is_ok();
-        let config2: Config2 = load_path(path2.clone());
+        let mut config2: Config2 = load_path(path2.clone());
+        // The service's own record of the display settings stays: the
+        // profile's never comes in (HOST_OPTIONS)
+        keep_host_options(
+            &mut config2.options,
+            &Config::load_::<Config2>("2").options,
+        );
         let config2 = crate::get_modified_time(&path2) > crate::get_modified_time(&Config2::file())
             && store_path(Config2::file(), config2).is_ok();
         ProfileImport::Imported { config, config2 }
@@ -2067,22 +2110,32 @@ impl Config {
     pub fn get_options_for_other_process() -> HashMap<String, String> {
         let mut options = Self::get_options();
         remove_secret_options(&mut options);
+        remove_host_options(&mut options);
         options
     }
 
     /// Takes the options another process of the client sent and keeps this
-    /// process's secret options, whatever the options sent carry (L442).
+    /// process's secret options (L442) and [`HOST_OPTIONS`], whatever the
+    /// options sent carry.
     pub fn set_options_from_other_process(mut v: HashMap<String, String>) {
-        keep_secret_options(&mut v, &CONFIG2.read().unwrap().options);
-        Self::set_options(v);
+        // One write lock from reading what this process keeps to storing, so
+        // a change this process makes meanwhile is neither lost nor undone
+        let mut own = CONFIG2.write().unwrap();
+        keep_secret_options(&mut v, &own.options);
+        keep_host_options(&mut v, &own.options);
+        Self::set_options_locked(&mut own, v);
     }
 
-    pub fn set_options(mut v: HashMap<String, String>) {
+    pub fn set_options(v: HashMap<String, String>) {
+        Self::set_options_locked(&mut CONFIG2.write().unwrap(), v);
+    }
+
+    /// [`Config::set_options`] with the lock already taken.
+    fn set_options_locked(config: &mut Config2, mut v: HashMap<String, String>) {
         Self::purify_options(&mut v);
         if !Self::holds_secrets() {
             remove_secret_options(&mut v);
         }
-        let mut config = CONFIG2.write().unwrap();
         if config.options == v {
             return;
         }
@@ -3907,6 +3960,9 @@ pub fn allow_insecure_tls_fallback() -> bool {
 pub mod keys {
     /// The 2FA secret (TOTP), see [`super::SECRET_OPTIONS`].
     pub const OPTION_2FA: &str = "2fa";
+    /// The display settings Windows privacy mode changed, to restore them
+    /// (see [`super::HOST_OPTIONS`]).
+    pub const OPTION_REG_RECOVERY: &str = "reg_recovery";
     pub const OPTION_VIEW_ONLY: &str = "view_only";
     pub const OPTION_SHOW_MONITORS_TOOLBAR: &str = "show_monitors_toolbar";
     pub const OPTION_COLLAPSE_TOOLBAR: &str = "collapse_toolbar";
@@ -5625,6 +5681,149 @@ pub(crate) mod tests {
             sent2.options.get("custom-rendezvous-server").map(String::as_str),
             Some("x")
         );
+    }
+
+    #[test]
+    fn test_another_process_can_neither_read_nor_write_host_options() {
+        let _guard = config_state_test_lock();
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+        let own = r#"{"path":"SYSTEM\\own","key":"Recent"}"#;
+        Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), own.to_owned());
+        Config::set_option("custom-rendezvous-server".to_owned(), "example.org".to_owned());
+
+        assert!(!Config::get_options_for_other_process().contains_key(keys::OPTION_REG_RECOVERY));
+        assert!(!Config2::get_for_other_process()
+            .options
+            .contains_key(keys::OPTION_REG_RECOVERY));
+
+        let planted = r#"{"path":"SOFTWARE\\planted","key":"Run"}"#;
+        let mut options = Config::get_options_for_other_process();
+        options.insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        options.insert("custom-rendezvous-server".to_owned(), "other.example.org".to_owned());
+        Config::set_options_from_other_process(options);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), own);
+        assert_eq!(Config::get_option("custom-rendezvous-server"), "other.example.org");
+
+        let mut config2 = Config2::get_for_other_process();
+        config2
+            .options
+            .insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        Config2::set_from_other_process(config2);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), own);
+
+        // Absent stays absent: a stale copy can't bring one back
+        Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), String::new());
+        let mut options = Config::get_options_for_other_process();
+        options.insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        Config::set_options_from_other_process(options);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), "");
+        let mut config2 = Config2::get_for_other_process();
+        config2
+            .options
+            .insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+        Config2::set_from_other_process(config2);
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), "");
+
+        // The process that keeps it still writes it
+        Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), own.to_owned());
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), own);
+    }
+
+    /// This process changes its record while another process keeps sending
+    /// its options and its whole config: the other process's writes never
+    /// put back an older record or bring back a cleared one.
+    #[test]
+    fn test_another_process_racing_this_one_never_changes_its_host_options() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let _guard = config_state_test_lock();
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+        const ROUNDS: usize = 3000;
+        let record = |i: usize| match i % 3 {
+            // Cleared every third round: absence has to stay absence too
+            0 => String::new(),
+            _ => format!(r#"{{"path":"SYSTEM\\set-{i}","key":"Recent"}}"#),
+        };
+        Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), record(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let other = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut round = 0usize;
+                while !done.load(Ordering::SeqCst) {
+                    round += 1;
+                    if round % 2 == 0 {
+                        let mut options = Config::get_options_for_other_process();
+                        options.insert("view-only".to_owned(), (round % 4 == 0).to_string());
+                        Config::set_options_from_other_process(options);
+                    } else {
+                        Config2::set_from_other_process(Config2::get_for_other_process());
+                    }
+                }
+            })
+        };
+        let mut changed = 0;
+        for i in 1..=ROUNDS {
+            let current = Config::get_option(keys::OPTION_REG_RECOVERY);
+            if current != record(i - 1) {
+                changed += 1;
+            }
+            Config::set_option(keys::OPTION_REG_RECOVERY.to_owned(), record(i));
+        }
+        done.store(true, Ordering::SeqCst);
+        other.join().unwrap();
+        assert_eq!(changed, 0, "another process changed this process's record");
+        assert_eq!(Config::get_option(keys::OPTION_REG_RECOVERY), record(ROUNDS));
+    }
+
+    /// An install that imports a profile keeps the service's own record, or
+    /// its absence: the profile's record never comes in.
+    #[test]
+    fn test_a_profile_import_keeps_the_service_s_host_options() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let planted = r#"{"path":"SOFTWARE\\planted","key":"Run"}"#;
+        let own = r#"{"path":"SYSTEM\\own","key":"Recent"}"#;
+        for service_record in [None, Some(own)] {
+            let mut service = Config::default();
+            service.id = "222222222".to_owned();
+            Config::store_(&service, "");
+            let mut service2 = Config2::default();
+            if let Some(own) = service_record {
+                service2
+                    .options
+                    .insert(keys::OPTION_REG_RECOVERY.to_owned(), own.to_owned());
+            }
+            Config::store_(&service2, "2");
+            let (portable, mut portable2) = portable_run();
+            portable2
+                .options
+                .insert(keys::OPTION_REG_RECOVERY.to_owned(), planted.to_owned());
+            let profile = PortableProfile::new("host-options", &portable, &portable2);
+            assert_eq!(
+                Config::import_profile(&profile.file),
+                ProfileImport::Imported {
+                    config: true,
+                    config2: true
+                }
+            );
+            let after = Config::load_::<Config2>("2").options;
+            assert_eq!(
+                after.get(keys::OPTION_REG_RECOVERY).map(String::as_str),
+                service_record,
+                "the profile's record came in"
+            );
+            assert_eq!(
+                after.get("custom-rendezvous-server").map(String::as_str),
+                Some("portable.example.org"),
+                "the rest of the profile's settings came in"
+            );
+        }
     }
 
     #[test]
